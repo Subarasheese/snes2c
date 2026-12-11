@@ -1,0 +1,16 @@
+# Game ROMs: never commit or publish
+rom/
+GAMES/
+*.sfc
+*.smc
+*.fig
+*.swc
+*.spc
+*.bin
+*.gen
+*.smd
+*.md.zip
+build/
+external/
+__pycache__/
+*.pyc

@@ -7,8 +7,9 @@ recorded play. The same C, compiled for the PC with SDL3, runs as a native port.
 Every step works from the ROM alone, for any SNES game: the analysis finds the code from the vectors. Names for
 functions and variables are optional (`--names`, `--symbols`). Without them, a function is `sub_ADDRESS`.
 
-It has been checked on Super Mario World, Mega Man X, X2 and X3 (with the Cx4 co-processor) and Rock N' Roll
-Racing: in each, the C equals the reference on all 18,000 frames of a recorded play.
+It has been checked on Super Mario World, Mega Man X, X2 and X3 (with the Cx4 co-processor), Rock N' Roll Racing
+and International Superstar Soccer Deluxe: in each, the C equals the reference on all 18,000 frames of a recorded
+play. On Teenage Mutant Ninja Turtles IV: Turtles in Time it does on all 9,000 frames of one.
 
 No ROM, no generated C and no game data are in this repository. You need your own dump of each game.
 

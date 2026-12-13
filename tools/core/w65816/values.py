@@ -287,6 +287,12 @@ class Evaluator:
                 return vals[0]
             return (vals[0] + vals[1]).masked(bits)        # combining bytes into a word: disjoint bits
         if name == "zext":
+            # a value with unknowns and a constant in the top half of its width: the constant a negative one, an
+            # index register made from an entry counted from 1 (DEC, ASL: X = 2 * A - 2), which the unknowns keep
+            # inside the width; read as $FFFE + 2 * A, the table's base would be past the end of its bank
+            width = args[0].bits
+            if vals[0].terms and width < bits and vals[0].const >= 1 << (width - 1):
+                return Lin(vals[0].const - (1 << width), vals[0].terms)
             return vals[0]
         if name == "trunc":
             return vals[0].masked(bits)
@@ -397,9 +403,12 @@ def classify(target, at_entry):
                 inline = True
             elif s[0] == "DB":
                 continue
-            elif s[0] == "tb":
+            elif s[0] == "tb" and c < 2:
                 return None             # a pointer read through a pointer
             else:
+                # (a value read from memory times 2 or more: an index into a table of words, from a variable such
+                # as an object's state (LDA $0000,X; ASL; TAX; LDA table,X): every entry, whatever its writers
+                # store (Turtles in Time's 04D3D4, entry 7 set by code the writers missed))
                 terms[s] = c
         terms = tuple(sorted(terms.items(), key=repr)) or None
         if index is None:

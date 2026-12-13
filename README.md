@@ -62,6 +62,12 @@ game's interrupts save of the code they interrupt: in the C an interrupt comes o
 
 To make a native port of the C, see [tools/port/README.md](tools/port/README.md).
 
+## Tests
+
+`python3 tests/snes/run.py --keep-going` runs the regression tests. They are small programs of their own, one for
+each quirk a game has shown, each put through the whole of the tools and checked against the reference. See
+[tests/snes/README.md](tests/snes/README.md).
+
 ## Layout
 
 | Folder | What it holds |
@@ -72,6 +78,7 @@ To make a native port of the C, see [tools/port/README.md](tools/port/README.md)
 | `tools/core/snes/runtime/` | the board the C runs on, shared by the check and the ports |
 | `tools/core/decompiler/` | the decompiler: data flow, signatures, structuring (no goto), variables, the C writer |
 | `tools/port/` | the ports' frontend: SDL3 window, sound, keyboard and gamepads, config, battery saves |
+| `tests/snes/` | the regression tests: their cases, the skeleton they run in, the assembler and the runner |
 
 [tools/core/README.md](tools/core/README.md) describes the tools in detail.
 

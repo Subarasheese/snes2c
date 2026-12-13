@@ -206,12 +206,13 @@ def work_ram_address(address):
     return (start >> 16) & 0x7F < 0x40 and end < (start & 0xFF0000) + 0x2000
 
 
-def load(rom_path):
+def load(rom_path, entry_banks=None):
     """The program split into functions, each through the stack pass: a place where functions meet whose code the
-    stack pass refuses alone (it pulls what they pushed) stays inside each of them, and the split is made again."""
+    stack pass refuses alone (it pulls what they pushed) stays inside each of them, and the split is made again.
+    'entry_banks': the data banks functions are called with, for discovery (prepare)."""
     cart = cartridge.detect(Path(rom_path).read_bytes())
     with Stage("discovery"):
-        found = discover.discover(cart)
+        found = discover.discover(cart, entry_banks=entry_banks)
     log(f"discovery: {len(found.result.functions)} functions, {len(found.result.instructions)} instructions")
     with Stage("block leaders"):
         leaders = translate_65816.leaders(found.result, found)
@@ -225,7 +226,8 @@ def load(rom_path):
         heads = program.shared_heads() | {target for node, targets in program.tail_switches.items()
                                           for target in targets if target in program.entries
                                           and target not in found.result.functions
-                                          and found.result.instructions[node[0]].flow == discover.dis.FLOW_JUMP}
+                                          and found.result.instructions[node[0]].flow in (
+                                              discover.dis.FLOW_JUMP, discover.dis.FLOW_RETURN)}
         log(f"split, round {round_}: {len(program.entries)} functions, {len(heads)} places where they meet")
         stage = Stage(f"stack pass on the places where functions meet, round {round_}")
         with stage:
@@ -243,6 +245,15 @@ def load(rom_path):
                     # (code that cannot be built alone, a PLP of flags its own code did not push: the functions
                     # that run into it know them, so it stays part of each)
                     refused.add(head)
+        # (a switch's targets before a refused one in a run of code it enters part way run into it: they pull what
+        # it pulls, and stay inside as it does (Turtles in Time's 0091FC: 129 stores in work RAM, then PLB, RTL))
+        for node, targets in program.tail_switches.items():
+            if found.kinds.get(node[0]) != "into code in work RAM":
+                continue
+            last = max((target[0] for target in targets if target in refused), default=None)
+            if last is not None:
+                refused |= {target for target in targets if target in program.entries
+                            and target[0] >> 16 == last >> 16 and target[0] < last}
         new = refused - kept_inside
         log(f"split, round {round_}: {len(refused)} places the stack pass refuses alone, {len(new)} of them new, "
             f"kept inside their callers")
@@ -314,6 +325,7 @@ def check(rom_path):
     stack_value_kept(built)
     flow = dataflow.Program(built, NoPointers(), handlers, signatures.CONTEXT)
     signatures.OPEN = set(starts)
+    signatures.GIVEN = {entry: {("r", functions.STACK_VALUE)} for entry in handlers}
     flow.solve()
     while sum(len(preserved.analyse(function, flow.call_writes, context=signatures.CONTEXT))
               for function in built.values()):
@@ -366,11 +378,27 @@ def decimal_checked(built):
     return proven, runtime
 
 
-def prepare(rom_path):
+def called_banks(built):
+    """{function: DB} for the functions the core runs that every call hands one constant data bank (the banks pass
+    made it a constant in their core_call)."""
+    place = 3 + functions.CORE_REGISTERS.index(functions.lift.DB)
+    seen = {}
+    for function in built.values():
+        for block in function.blocks.values():
+            for statement in block.statements:
+                if isinstance(statement, ir.Effect) and statement.name == "core_call" \
+                        and isinstance(statement.args[0], ir.Const):
+                    bank = statement.args[place]
+                    seen.setdefault(statement.args[0].value & 0xFFFFFF, set()).add(
+                        bank.value & 0xFF if isinstance(bank, ir.Const) else None)
+    return {entry: banks_.pop() for entry, banks_ in seen.items() if len(banks_) == 1 and None not in banks_}
+
+
+def prepare(rom_path, entry_banks=None):
     """The program's functions through the stack pass, DB and D, the data flow and the signatures:
     (program, built, refused, flow, found)."""
     configure()
-    program, builder = load(rom_path)
+    program, builder = load(rom_path, entry_banks)
     built, failures = build_all(program, builder)
     if failures:
         # (by kind: the message with its addresses and widths taken out)
@@ -421,6 +449,17 @@ def prepare(rom_path):
         found_banks = banks.Banks(built, handlers + starts, refused, program.cart.place,
                                   reset=program.cart.vectors()["reset"]).run()
     found_banks.substitute()
+    if entry_banks is None:
+        # the functions the core runs, with the data bank their calls give them: discovery again with those, for
+        # their tables read through DB; where it then finds jump targets it did not have, everything again with
+        # them (Turtles in Time's 038187, LDA table,Y; PHA; RTS, called with DB 1 in bank 3)
+        called = called_banks(built)
+        if called:
+            with Stage("discovery with the banks functions are called with", quiet=True):
+                again = discover.discover(program.cart, entry_banks=called)
+            if again.dispatch != program.found.dispatch:
+                log(f"tables read through the data bank callers give: {len(called)} functions; again with them")
+                return prepare(rom_path, called)
     proven, runtime = decimal_checked(built)
     log(f"stack addresses summed with the decimal flag taken as clear: {proven} proven so, {runtime} checked as "
         f"they run")
@@ -436,6 +475,7 @@ def prepare(rom_path):
     stack_value_kept(built)
     flow = dataflow.Program(built, NoPointers(), handlers, signatures.CONTEXT)
     signatures.OPEN = set(starts)
+    signatures.GIVEN = {entry: {("r", functions.STACK_VALUE)} for entry in handlers}
     with Stage("data flow", quiet=True):
         flow.solve()
     log("data flow: solved; registers put back")
@@ -845,7 +885,9 @@ def vectors_c(cart, built, handlers, emitter, thread_starts=()):
             lines.append(f"\tnot_decompiled(0x{vectors[vector]:06X}u);")
         else:
             entry = found[0]
-            arguments = ["0"] * len(emitter.by_value(entry))
+            # (S: the interrupted code's, less what the interrupt pushed; the rest the handler does not read)
+            arguments = ["interrupt_stack()" if value == ("r", functions.STACK_VALUE) and vector != "reset" else "0"
+                         for value in emitter.by_value(entry)]
             pointers_ = emitter.by_pointer(entry)
             if pointers_:
                 lines.append(f"\tuint32_t scratch[{len(pointers_)}];")

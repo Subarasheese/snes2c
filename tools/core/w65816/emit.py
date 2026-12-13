@@ -218,7 +218,10 @@ class SnesWriter(emit.FunctionWriter):
         if name == "core_table_call":
             values = ", ".join(self.exact(arg) for arg in args[3:13])
             return [f"core_table_call(0x{args[0].value:06X}u, {args[1].value}, {args[2].value}, {values}, "
-                    f"0x{args[13].value:06X}u, 0x{args[14].value:06X}u, 0x{args[15].value:06X}u, {args[16].value});"]
+                    f"0x{args[13].value:06X}u, 0x{args[14].value:06X}u, 0x{args[15].value:06X}u, {args[16].value}, "
+                    f"{self.exact(args[17])});"]
+        if name == "stack_set":
+            return [f"stack_set({self.exact(args[0])});"]
         if name == "core_call":
             values = ", ".join(self.exact(arg) for arg in args[3:])
             return [f"core_call(0x{args[0].value:06X}u, {args[1].value}, {args[2].value}, {values});"]

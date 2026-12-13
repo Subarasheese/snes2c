@@ -53,6 +53,9 @@ SCRATCH_CONTEXT = {}
 CONSTANT = {}
 # the functions nothing reaches (decompile.py)
 OPEN = set()
+# entry -> the inputs its way in gives it, as a caller would (an interrupt handler: S, the interrupted code's less
+# what the interrupt pushed, decompile_65816.py)
+GIVEN = {}
 # entry -> register numbers the function reads before setting them only on a path the game never takes
 # (symbols.txt's unread lines, decompile.py): no input of it, they start at 0 as an unset input does
 UNREAD = {}
@@ -131,7 +134,7 @@ def provided_inputs(flow, written):
                     if target in provided:
                         provided[target] |= available
         for entry in flow.functions:
-            new = inputs[entry] if entry in OPEN else inputs[entry] & provided[entry]
+            new = inputs[entry] if entry in OPEN else inputs[entry] & (provided[entry] | GIVEN.get(entry, set()))
             new = {value for value in new if value[0] != "r" or value[1] not in UNREAD.get(entry, ())}
             if new != params[entry]:
                 params[entry] = new

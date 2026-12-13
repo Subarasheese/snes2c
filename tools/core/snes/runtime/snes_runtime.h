@@ -189,14 +189,20 @@ void native_mode(void);
  * address its call pushed; CORE_STACK, the core's own, where a thread starts), until it returns; A, X, Y and the
  * flags are then the core's */
 #define CORE_STACK 0x10000u
+/* S where the C sets it (TCS, TXS): the board keeps it, and with it the S an interrupt handler's C starts with,
+ * interrupt_stack(): the interrupted code's less the 4 bytes the interrupt pushed (K, PC, P), so that code the core
+ * runs from the handler pushes where the console's would */
+void stack_set(uint32_t s);
+uint32_t interrupt_stack(void);
 void core_call(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d,
 	uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal, uint32_t s);
-/* a table call's routine (Super Mario World's ExecutePtr): the core runs it from the call, the return address
- * 'following' - 1 pushed as the call pushed it ('pushed' bytes), until it leaves its code [first, end) */
+/* a table call's routine (Super Mario World's ExecutePtr): the core runs it from the call, S 's' (the C's
+ * stack_pointer at the call), the return address 'following' - 1 pushed as the call pushed it ('pushed' bytes),
+ * until it leaves its code [first, end) */
 void core_table_call(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y,
 	uint32_t d, uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal,
-	uint32_t first, uint32_t end, uint32_t following, unsigned pushed);
-uint32_t core_register(unsigned number);    /* 0 A, 1 X, 2 Y (3 D, 4 DB: a thread's first code, below) */
+	uint32_t first, uint32_t end, uint32_t following, unsigned pushed, uint32_t s);
+uint32_t core_register(unsigned number);    /* 0 A, 1 X, 2 Y, 3 D, 4 DB (DB: what code in work RAM left) */
 uint32_t core_flag(unsigned number);        /* 0 N, 1 V, 2 Z, 3 C, 4 D */
 void not_decompiled(uint32_t address);      /* a function the C could not be written for: stops */
 /* what the data bus holds before an operation reads an operand outside work RAM and the ROM (the operand's last

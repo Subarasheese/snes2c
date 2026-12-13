@@ -439,7 +439,13 @@ static void core_leave(uint32_t address, uint32_t d, uint32_t db, uint32_t decim
 	core_flags[2] = cpu->z;
 	core_flags[3] = cpu->c;
 	core_flags[4] = cpu->d;
-	if (cpu->dp != (uint16_t)d || cpu->db != (uint8_t)db)
+	core_registers[3] = cpu->dp;
+	core_registers[4] = cpu->db;
+	// (code in work RAM, which the decompiler does not see, may leave another DB: the C takes it, core_register(4);
+	// International Superstar Soccer Deluxe's routine at $0008, a block move its caller puts DB back after)
+	const uint32_t bank = (address >> 16) & 0xff, low = address & 0xffff;
+	const bool in_work_ram = bank == 0x7e || bank == 0x7f || ((bank & 0x7f) < 0x40 && low < 0x2000);
+	if (cpu->dp != (uint16_t)d || (cpu->db != (uint8_t)db && !in_work_ram))
 		stop_run("code the core ran changed D or DB", address);
 	if (cpu->d != (decimal & 1))
 		stop_run("code the core ran changed the decimal flag", address);
@@ -496,10 +502,16 @@ void machine_core_report(FILE *out)
 	}
 }
 
+// the S the board keeps where the C sets it (a C function's own pushes stay in its variables); a call the core runs
+// from an S the C gives leaves it as the call found it (core_call, core_table_call)
+void stack_set(uint32_t s) { snes->cpu->sp = (uint16_t)s; }
+uint32_t interrupt_stack(void) { return (uint16_t)(snes->cpu->sp - 4); }
+
 void core_call(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d,
 	uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal, uint32_t s)
 {
 	Cpu *cpu = snes->cpu;
+	const uint16_t kept = cpu->sp;      // (the board's S: stack_set)
 	core_enter(m, x, a, x_register, y, d, db, negative, overflow, zero, carry, decimal);
 	// (the code starts with S as the C has it: the return address that brings it back is pushed above it, three
 	// bytes for RTL or RTS; the highest is the caller's where the code returns with RTS, and is put back)
@@ -524,20 +536,24 @@ void core_call(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_
 	}
 	if (cpu->sp == (uint16_t)(start - 1) && start < 0x2000)
 		snes->ram[start] = above;
-	cpu->sp = start;
+	cpu->sp = s == CORE_STACK ? start : kept;
 	report_core(address, core_instructions - before);
 	core_leave(address, d, db, decimal);
 }
 
-// a table call: the routine runs from the call, its return address (the table's) on the stack as the call pushed
-// it, until it leaves its own code [first, end) with the stack where it was before the call (an interrupt inside
-// it runs on the core and comes back)
+// a table call: the routine runs from the call, S as the C has it there, its return address (the table's) on the
+// stack as the call pushed it, until it leaves its own code [first, end) with the stack where it was before the
+// call (an interrupt inside it runs on the core and comes back). The bytes it pushes and pulls are where the
+// console's would be: work RAM below S (a stack page the check compares, a test whose S starts at $1FFF)
 void core_table_call(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y,
 	uint32_t d, uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal,
-	uint32_t first, uint32_t end, uint32_t following, unsigned pushed)
+	uint32_t first, uint32_t end, uint32_t following, unsigned pushed, uint32_t s)
 {
 	Cpu *cpu = snes->cpu;
+	const uint16_t kept = cpu->sp;      // (the board's S: stack_set)
 	core_enter(m, x, a, x_register, y, d, db, negative, overflow, zero, carry, decimal);
+	if (s != CORE_STACK)
+		cpu->sp = (uint16_t)s;
 	const uint16_t start = cpu->sp;
 	const uint32_t back = following - 1;
 	if (pushed == 3)
@@ -555,6 +571,8 @@ void core_table_call(uint32_t address, unsigned m, unsigned x, uint32_t a, uint3
 		if ((at < first || at >= end) && cpu->sp == start)
 			break;
 	}
+	if (s != CORE_STACK)
+		cpu->sp = kept;
 	core_leave(address, d, db, decimal);
 }
 

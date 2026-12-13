@@ -219,7 +219,10 @@ def ram_offset(address):
 class RamCode:
     """What snesref --ram-code says ran in work RAM: the instructions that ran (place, M, X) and the bytes the CPU
     found there, for the disassembler (read8). A byte seen as two values (code the game wrote again) is not
-    known, nor one no instruction that ran was read from."""
+    known, nor one no instruction that ran was read from. Code with such a byte (an operand the game rewrites
+    between runs, the immediate of an "ADC #n" it writes before each call) is not code the decompiler knows: no
+    instruction starts in its run of code (the bytes that ran, 8 or fewer apart), so a call of it runs on the core
+    and comes back as the code does."""
 
     def __init__(self, text):
         self.ran = set()
@@ -242,6 +245,20 @@ class RamCode:
                 value = (found >> (8 * (3 - number))) & 0xFF
                 if place is not None and self.bytes.setdefault(place, value) != value:
                     self.changed.add(place)
+        if self.changed:
+            runs, run = [], []
+            for offset in sorted(self.bytes):
+                if run and offset - run[-1] > 8:
+                    runs.append(run)
+                    run = []
+                run.append(offset)
+            runs.append(run)
+            rewritten = set()
+            for run in runs:
+                if self.changed & set(run):
+                    rewritten |= set(range(run[0], run[-1] + 1))
+            self.starts -= rewritten
+            self.ran = {key for key in self.ran if key[0] not in rewritten}
 
     def starts_at(self, address):
         """Whether an instruction that ran started at 'address' (with any widths)."""
@@ -409,6 +426,12 @@ def exit_widths(functions):
     return marked
 
 
+def in_work_ram(address):
+    """Whether an address is in work RAM: banks $7E and $7F, and its low 8 KB in the system banks."""
+    bank, low = (address >> 16) & 0xFF, address & 0xFFFF
+    return bank in (0x7E, 0x7F) or ((bank & 0x7F) < 0x40 and low < 0x2000)
+
+
 def core_call(target, m, x, table_call=None, uses=None, pushes=0):
     """Statements that run code on the reference's core (code in RAM, or a function the decompiler cannot take):
     Effect core_call with the registers and flags the C has, and S as the code starts with it (STACK_VALUE, less
@@ -423,16 +446,23 @@ def core_call(target, m, x, table_call=None, uses=None, pushes=0):
                 else ir.const(0, lift.REGISTER_BITS[index]) for index in CORE_REGISTERS) \
         + tuple(ir.Flag(name) if reads is None or name in reads else ir.const(0, 1) for name in CORE_FLAGS)
     if table_call is not None:
-        # (a table call: the routine's code ends at 'end', the return address the call pushed is 'following')
+        # (a table call: the routine's code ends at 'end', the return address the call pushed is 'following'; S
+        # as the call finds it, where the call pushes that address)
         name, start, end, following, pushed = table_call
+        stack = ir.Reg(STACK_VALUE, lift.REGISTER_BITS[lift.S])
         statements = [ir.Effect(name, args + (ir.const(start, 32), ir.const(end, 32), ir.const(following, 32),
-                                              ir.const(pushed, 8)))]
+                                              ir.const(pushed, 8), stack))]
     else:
         stack = ir.Reg(STACK_VALUE, lift.REGISTER_BITS[lift.S])
         if pushes:
             stack = ir.op("sub", (stack, ir.const(pushes, stack.bits)), stack.bits)
         statements = [ir.Effect("core_call", args + (stack,))]
-    # (DB and D: the core keeps them, which the runtime checks; the passes then keep what they know of them)
+    # (DB and D: the core keeps them, which the runtime checks; the passes then keep what they know of them. Code in
+    # work RAM, which the decompiler does not see, may leave another DB: the C takes the one it left
+    # (International Superstar Soccer Deluxe's routine at $0008, a block move, its caller's PLB after it))
+    if table_call is None and in_work_ram(target):
+        statements.append(ir.SetReg(lift.DB, ir.op("helper:core_register", (ir.const(4, 8),),
+                                                   lift.REGISTER_BITS[lift.DB])))
     for number, index in enumerate(CORE_REGISTERS[:3]):
         if writes is None or index in writes:
             value = ir.op("helper:core_register", (ir.const(number, 8),), lift.REGISTER_BITS[index])
@@ -904,6 +934,12 @@ class Builder:
         control = lifter.control
         prefix = f"t{address:06X}_{self.variants[node]}_"
         drop_stack = control.kind in ("call", "return")
+        if control.kind == "return" and address in self.program.found.dispatch \
+                and address in getattr(self.program.found, "pushed_returns", ()):
+            # (a return used as a jump to an address its own code pushed: what it pulls is gone from the stack
+            # there, and the code it goes to starts with SP past it, as the function had it before the push (Turtles
+            # in Time's 0091FC into work RAM, and 03818B, LDA table,Y; PHA; RTS))
+            drop_stack = False
         if instruction.mnemonic == "xce":
             # the mode switch: the analysis knows the carry it takes (CLC before it: native mode, the C's); the
             # runtime keeps the mode, and the carry takes the old E
@@ -977,6 +1013,13 @@ class Builder:
                     block.constants.pop(changed.index, None)
             changed.origin = address
             block.statements.append(changed)
+            if isinstance(changed, ir.SetReg) and changed.index == lift.S and instruction.mnemonic in ("tcs", "txs"):
+                # a new S: the board keeps it, for the interrupt handlers' C, whose S is the interrupted code's
+                # (interrupt_stack: a call the core runs from the handler pushes where the console's would)
+                # (Turtles in Time's NMI, whose code at 00915D jumps into work RAM by a pushed address and RTL)
+                stack_set = ir.Effect("stack_set", (ir.Reg(STACK_VALUE, lift.REGISTER_BITS[lift.S]),))
+                stack_set.origin = address
+                block.statements.append(stack_set)
         following = self.edges_of(node)
         kind = control.kind
         if address in self.result.suspends:

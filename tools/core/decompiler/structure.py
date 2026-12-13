@@ -1857,6 +1857,13 @@ def structured(function, control_name):
             if found[0] < best[0] and found[1] <= size(tree) + LARGER_GROWTH \
                     or found[0] == best[0] < len(labels) and found[1] < best[1]:
                 best, chosen = found, way
+    elif any(isinstance(block.end, ir.Switch) for block in function.blocks.values()):
+        # (no jumps left, but cases that each write again the code of the cases after them, which they run on into:
+        # cases that stop where the next starts and fall through into it, when that is much smaller (Turtles in
+        # Time's 0091FC, 129 stores in work RAM entered part way))
+        other, other_labels = structure(function, None, None, False, True)
+        if not other_labels and size(other) + LARGER_GROWTH <= best[1]:
+            chosen = (None, False, True)
     return structure(function, control_name, *chosen)
 
 

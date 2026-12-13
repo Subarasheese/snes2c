@@ -305,6 +305,26 @@ def analyze(mem, entries, canonical, table_calls=None, labels=frozenset(), data=
         if routine is not None:
             enter(routine, None, None)
 
+    def returns(key, state, address):
+        """The function 'key' returns from 'address' with 'state': its exit flags, and the code after the calls to
+        it."""
+        exit_flags = (state.m, state.x)
+        # (the carry the returns leave goes to the code after the call: a routine that returns with a 16-bit A
+        # only by CLC RTL, its caller's BCC then never falls into code written for an 8-bit A (MMX 849C0E))
+        new = exit_flags not in result.exits[key]
+        carry = state.carry if new else result.exit_carry.get((key, exit_flags))
+        if carry != state.carry:
+            carry = None
+        if new or carry != result.exit_carry.get((key, exit_flags)):
+            result.exits[key].add(exit_flags)
+            result.exit_carry[(key, exit_flags)] = carry
+            for following_address, after, caller, call_address, call_flags in waiting.get(key, ()):
+                result.successors.setdefault(call_address, set()).add(following_address)
+                push(following_address, State(exit_flags[0], exit_flags[1], carry, after.saved), caller,
+                     address, edge=False)
+                result.edges.setdefault(caller, {}).setdefault((call_address, *call_flags), set()).add(
+                    (following_address, *exit_flags))
+
     while work:
         address, state, key = work.popleft()
         opcode = mem.read8(address)
@@ -387,6 +407,16 @@ def analyze(mem, entries, canonical, table_calls=None, labels=frozenset(), data=
                 result.indirect[address] = instruction
                 for target, m, x in dispatch.get(address, ()):
                     go(target, State(state.m if m is None else m, state.x if x is None else x, None, state.saved))
+                if not dispatch.get(address) and not state.past and instruction.operand.mode in (
+                        "absolute_ind", "absolute_x_ind") and instruction.mnemonic == "jmp":
+                    # a jump through memory with no targets known: the core runs the function, which may come back
+                    # through it (to code that returns), with the widths it has here, as a call through memory with
+                    # no targets is taken to; the code after the calls to it is code (Turtles in Time's 00A1A7, a
+                    # jump through a table its caller's A indexes, the loop after its call at 00A196). Only JMP (a)
+                    # and JMP (a,X), within the bank: a JML through memory is how a routine that pulled its own
+                    # return address goes on (a call followed by a table of long pointers: Super Mario World's
+                    # 0086FA, whose callers' tables would be read as the code after the call)
+                    returns(key, state, address)
             elif canonical(instruction.target) in table_calls and _pushed_return(mem, address, following):
                 table_call(canonical(instruction.target), following, state, key, (address, *here))
             else:
@@ -427,22 +457,7 @@ def analyze(mem, entries, canonical, table_calls=None, labels=frozenset(), data=
                 continue
             if state.past:
                 continue        # (a return past the caller: not one with flags for the code after the call)
-            exit_flags = (state.m, state.x)
-            # (the carry the returns leave goes to the code after the call: a routine that returns with a 16-bit A
-            # only by CLC RTL, its caller's BCC then never falls into code written for an 8-bit A (MMX 849C0E))
-            new = exit_flags not in result.exits[key]
-            carry = state.carry if new else result.exit_carry.get((key, exit_flags))
-            if carry != state.carry:
-                carry = None
-            if new or carry != result.exit_carry.get((key, exit_flags)):
-                result.exits[key].add(exit_flags)
-                result.exit_carry[(key, exit_flags)] = carry
-                for following_address, after, caller, call_address, call_flags in waiting.get(key, ()):
-                    result.successors.setdefault(call_address, set()).add(following_address)
-                    push(following_address, State(exit_flags[0], exit_flags[1], carry, after.saved), caller,
-                         address, edge=False)
-                    result.edges.setdefault(caller, {}).setdefault((call_address, *call_flags), set()).add(
-                        (following_address, *exit_flags))
+            returns(key, state, address)
         else:                   # trap, halt
             result.stops.setdefault(address, instruction.mnemonic)
 

@@ -45,6 +45,7 @@ import disassemble  # noqa: E402
 from w65816 import emit  # noqa: E402
 from v60 import ir  # noqa: E402
 from w65816 import banks, cartridge, discover, flags, timing  # noqa: E402
+from w65816 import disassembler as dis  # noqa: E402
 from w65816 import function as functions  # noqa: E402
 from w65816 import ramwords, words  # noqa: E402
 import timing_sidecar  # noqa: E402  (the readable C and its timing apart)
@@ -145,8 +146,17 @@ def start_heartbeat():
 
 def configure():
     cpu.use(cpu.W65816)
+    # (the passes and the writer recurse through expressions, and a long run of arithmetic on one register is one
+    # expression hundreds deep: with or without the cache (tests/snes/cases/stack_saved_far_from_its_load.s))
+    sys.setrecursionlimit(100000)
     stack.STACK_VALUE = functions.STACK_VALUE    # (S's value, where a yield stores it: w65816/function.py)
     stack.STACK_VALUE_BIAS = 1                   # (SP, the lift's, is the last byte pushed: S + 1)
+    stack.MOVED_STACKS = True                    # (S moved to fill a table, then given back: stack.py)
+    timing.STACK_VALUE = functions.STACK_VALUE   # (its accesses, the stack's, already counted: timing.on_stack)
+    stack.REAL_FRAMES = True    # (a function that gives its stack's address to other code keeps it in memory too)
+    # (an interrupt there pushes into the table, and so does its handler: the runtime runs it on the core, from S and
+    # the registers the C has where each block starts (snes_runtime.h core_interrupt_state))
+    stack.MOVED_STATE = lambda value: ir.Effect("core_interrupt_state", functions.register_arguments() + (value,))
     # (S copied to A or X and back: a C compiler's arguments dropped; not D, the direct page a frame becomes, which
     # the callees are handed and read the frame through: it keeps the stack address as its value (stack.real_value),
     # and the frame its bytes in work RAM, where the CPU has them)
@@ -442,7 +452,8 @@ def prepare(rom_path, entry_banks=None):
     by_id = {builder.function_id(node): node for node in program.entries}
     wrong = misdecoded(refused, built, by_id, program.cart)
     log(f"widths no call brings, the bytes read wrongly with them: {len(wrong)}")
-    log(f"calls the core runs instead: {through_core(built, refused, by_id, wrong)}")
+    leaving = {by_id[entry] for entry in refused if entry in by_id and builder.leaves_d(by_id[entry])}
+    log(f"calls the core runs instead: {through_core(built, refused, by_id, wrong, leaving)}")
     handlers = [entry for entry in built if (entry & 0xFFFFFF) in set(program.cart.vectors().values())]
     with Stage("DB and D (banks pass)", quiet=True):
         starts = thread_entries(program.found.result.thread_starts, built)
@@ -705,6 +716,32 @@ def cut_misread(built, builder, cart):
                         candidates.append(node)
                         break
         key = builder.by_id[entry]
+        # (a node whose widths its own code has just set, SEP or REP a few instructions before on the one way to it,
+        # is read rightly: it is the other reading of its bytes that is cut, though cutting either would leave a
+        # function the pass takes (Goof Troop's 009D5C after SEP #$30 at 009D56))
+        before = {}
+        for node in body:
+            for following in builder.program.edges.get(node, ()):
+                before.setdefault(following, set()).add(node)
+
+        def anchored(node):
+            for _ in range(8):
+                ways = before.get(node, ())
+                if len(ways) != 1:
+                    return False
+                node = next(iter(ways))
+                instruction = builder.program.found.result.instructions.get(node[0])
+                if instruction is None or instruction.flow != dis.FLOW_NORMAL:
+                    return False
+                if instruction.mnemonic in ("sep", "rep") and instruction.operand.value & 0x30:
+                    return True
+            return False
+
+        rightly = {}        # (widths -> how many candidates are read rightly with them)
+        for node in candidates:
+            if anchored(node):
+                rightly[node[1:]] = rightly.get(node[1:], 0) + 1
+        candidates = [node for node in candidates if not anchored(node)]
         good = []
         for node in sorted(candidates, key=repr)[:8]:
             builder.cut[key] = {node}
@@ -715,6 +752,31 @@ def cut_misread(built, builder, cart):
             if stack_clean(trial):
                 good.append(node)
         builder.cut.pop(key, None)
+        if not good and candidates:
+            # no one path alone: the widths come back from a call and the misread code goes round, entered at
+            # several places and with several widths (Goof Troop's 009D5C: a callee far down, 018629, returns with
+            # a 16-bit A on a way its counter rules out, and the loop after the call at 009D87 then reads as other
+            # instructions that branch into the middle of 009D56's). All the candidates of other widths than one
+            # are cut together: the widths of the code read rightly first, then the function's own, then those
+            # most of its code has
+            counts = {}
+            for node in body:
+                counts[node[1:]] = counts.get(node[1:], 0) + 1
+            for kept in sorted(counts, key=lambda widths: (-rightly.get(widths, 0), widths != key[1:],
+                                                           -counts[widths], repr(widths))):
+                group = {node for node in candidates if node[1:] != kept}
+                if not group or len(group) == len(candidates) and kept != key[1:]:
+                    continue
+                builder.cut[key] = group
+                try:
+                    trial = builder.build(key)
+                except functions.Unsupported:
+                    builder.cut.pop(key, None)
+                    continue
+                if stack_clean(trial):
+                    good = sorted(group, key=repr)
+                    break
+                builder.cut.pop(key, None)
         if good:
             builder.cut[key] = set(good)
             built[entry] = builder.build(key)
@@ -722,10 +784,10 @@ def cut_misread(built, builder, cart):
     return changed
 
 
-def through_core(built, refused, by_id, wrong=frozenset()):
+def through_core(built, refused, by_id, wrong=frozenset(), leaves_d=frozenset()):
     """Calls of functions the stack pass refuses become calls of the reference's core (function.core_call), which
     runs them as the CPU would: a tail call then returns. Calls of those 'wrong' lists (misdecoded) stop the run
-    instead. Returns how many."""
+    instead. 'leaves_d': the nodes of those that return with another D (Builder.leaves_d). Returns how many."""
     changed = 0
     for function in built.values():
         for block in function.blocks.values():
@@ -740,7 +802,7 @@ def through_core(built, refused, by_id, wrong=frozenset()):
                 if isinstance(statement, ir.Call) and statement.target in refused:
                     node = by_id[statement.target]
                     # (S as the callee starts: the stack pass has lowered it by the call's return address)
-                    for made in functions.core_call(node[0], node[1], node[2]):
+                    for made in functions.core_call(node[0], node[1], node[2], leaves_d=node in leaves_d):
                         made.origin = getattr(statement, "origin", None)
                         out.append(made)
                     changed += 1
@@ -754,7 +816,7 @@ def through_core(built, refused, by_id, wrong=frozenset()):
                 changed += 1
             elif isinstance(block.end, ir.TailCall) and block.end.target in refused:
                 node = by_id[block.end.target]
-                block.statements.extend(functions.core_call(node[0], node[1], node[2]))
+                block.statements.extend(functions.core_call(node[0], node[1], node[2], leaves_d=node in leaves_d))
                 block.end = ir.Return()
                 changed += 1
     return changed
@@ -869,6 +931,13 @@ def thread_entries(thread_starts, built):
     return sorted(entry for entry in built if entry & 0xFFFFFF in places)
 
 
+def stack_return_address(s):
+    """C for the three bytes above S 's' (a C expression) on the board's stack: the return address there, for a
+    function the runtime enters that reads its own (a thread's first code that hands its return address's bytes on
+    to a callee that reads them, Mega Man X3's 008148)."""
+    return " | ".join(f"((uint32_t)snes_read8((uint16_t)({s} + {1 + byte}u)) << {8 * byte})" for byte in range(3))
+
+
 def vectors_c(cart, built, handlers, emitter, thread_starts=()):
     """vectors.c: the entries the runtime calls (snes_runtime.h), each the C of the function at its vector, called
     with what it takes as zeros (a handler's registers are the interrupted code's, which it does not read); and the
@@ -888,6 +957,8 @@ def vectors_c(cart, built, handlers, emitter, thread_starts=()):
             # (S: the interrupted code's, less what the interrupt pushed; the rest the handler does not read)
             arguments = ["interrupt_stack()" if value == ("r", functions.STACK_VALUE) and vector != "reset" else "0"
                          for value in emitter.by_value(entry)]
+            if entry in emitter.needs_return_address:
+                arguments.insert(0, "0" if vector == "reset" else stack_return_address("interrupt_stack()"))
             pointers_ = emitter.by_pointer(entry)
             if pointers_:
                 lines.append(f"\tuint32_t scratch[{len(pointers_)}];")
@@ -913,6 +984,8 @@ def vectors_c(cart, built, handlers, emitter, thread_starts=()):
                     arguments.append(f"core_flag({functions.CORE_FLAGS.index(which)})")
                 else:
                     arguments.append("0")
+            if entry in emitter.needs_return_address:
+                arguments.insert(0, stack_return_address("thread_token()"))
             pointers_ = emitter.by_pointer(entry)
             if pointers_:
                 lines.append(f"\tuint32_t scratch[{len(pointers_)}];")
@@ -928,6 +1001,19 @@ def vectors_c(cart, built, handlers, emitter, thread_starts=()):
     lines.append("const SnesThreadEntry snes_thread_entries[] = {")
     lines += entries or ["\t{0, 0},"]
     lines += ["};", f"const unsigned snes_thread_entries_count = {len(entries)};", ""]
+    # the targets the C has cases for at each jump through a pointer the game keeps in work RAM (known_target)
+    known = []
+    sites = {}
+    for function in built.values():
+        for site, targets in getattr(function, "known_targets", {}).items():
+            sites.setdefault(site, set()).update(targets)
+    for site in sorted(sites):
+        known += [site, len(sites[site])] + sorted(sites[site])
+    lines.append("/* jumps through pointers kept in work RAM: the jump, how many targets the C knows, the targets */")
+    lines.append("const uint32_t snes_known_targets[] = {")
+    for start in range(0, len(known), 8):
+        lines.append("\t" + " ".join(f"0x{value:06X}u," for value in known[start:start + 8]))
+    lines += ["\t0," if not known else "", "};", f"const unsigned snes_known_targets_count = {len(known)};", ""]
     # the widths each block starts with, for the runtime to give a handler entered there (snes_runtime.h); a block
     # entered with them unknown, or one way and another, is left out (the runtime keeps the last it had)
     widths = {}

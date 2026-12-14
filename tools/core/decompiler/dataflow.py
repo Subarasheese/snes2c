@@ -40,7 +40,7 @@ from collections import deque
 
 from v60 import ir
 
-from . import cpu
+from . import cpu, parallel
 
 PARTS = ((0, 0x000000FF), (1, 0x0000FF00), (2, 0xFFFF0000))
 FULL = 0xFFFFFFFF
@@ -937,17 +937,27 @@ class Program:
         pending = deque(self.functions if starting is None else [e for e in self.functions if e in starting])
         queued = set(pending)
         solved = 0
+        workers = getattr(self, "_workers", None)
         while pending:
-            entry = pending.popleft()
-            queued.discard(entry)
-            solved += 1
-            new = self.solve_function(entry)
-            if new.key() != self.summaries[entry].key():
-                self.summaries[entry] = new
-                for user in self._users.get(entry, ()):
-                    if user not in queued and user in self.functions:
-                        queued.add(user)
-                        pending.append(user)
+            if workers is not None and workers.processes and len(pending) >= parallel.MINIMUM:
+                # (as many as there are, each from the summaries as they stand, in the worker processes: the same
+                # summaries in the end, which grow or shrink one way only, whatever order they are solved in)
+                batch = list(pending)
+                pending.clear()
+                queued.clear()
+                results = workers.run("solve_function", batch)
+            else:
+                entry = pending.popleft()
+                queued.discard(entry)
+                batch, results = [entry], [self.solve_function(entry)]
+            solved += len(batch)
+            for entry, new in zip(batch, results):
+                if new.key() != self.summaries[entry].key():
+                    self.summaries[entry] = new
+                    for user in self._users.get(entry, ()):
+                        if user not in queued and user in self.functions:
+                            queued.add(user)
+                            pending.append(user)
         return solved
 
     def reset(self):
@@ -957,6 +967,15 @@ class Program:
         self._users = None
 
     def solve(self):
+        """solve_outputs, with worker processes for the summaries (decompiler/parallel.py): the functions do not
+        change while it runs, the summaries and outputs do, which the workers hear of before each batch."""
+        with parallel.Workers(self, ("summaries", "exit_live")) as self._workers:
+            try:
+                return self.solve_outputs()
+            finally:
+                self._workers = None
+
+    def solve_outputs(self):
         """Summaries and outputs together. What a function hands back is live where it returns, so a
         function reads what it may hand back unchanged ("and.b #FF, R0" leaves R0 as it was: the caller's
         R0 goes through it). Outputs only grow, until they settle; with NARROW_OUTPUTS they then shrink to what

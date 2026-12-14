@@ -282,7 +282,7 @@ def call_targets(statement):
     return list(statement.choices)
 
 
-def across(functions, signatures, context, call_results, closed, rounds=100, written=None):
+def across(functions, signatures, context, call_results, closed, rounds=2000, written=None):
     """({function: {parameter register: bits every call passes as zero}}, {function: {result register: bits
     every way back leaves zero}}) (see the module's notes); 'call_results' is each function's
     {id(call): registers it hands back}, 'closed' the functions the C does not have every call of. With
@@ -296,12 +296,18 @@ def across(functions, signatures, context, call_results, closed, rounds=100, wri
     passed = {entry: {index: FULL for index in registers[entry][0]} for entry in functions
               if entry not in closed and registers[entry][0]}
     handed = {entry: {index: FULL for index in registers[entry][1]} for entry in functions if registers[entry][1]}
+    # (each function's own part of what the calls pass and the returns hand back, kept from round to round: a round
+    # analyses again only the functions whose parameters' bits or whose callees' results changed, which keeps a
+    # long chain of small changes cheap (Goof Troop's four routines from 019332 that call each other, with some
+    # 250 bytes of stack arguments each, which settle in nearly 400 rounds))
+    own_calls, own_ends, callees = {}, {}, {}
+    dirty = set(functions)
     for _ in range(rounds):
-        calls, ends = {}, {}
-
         def observe(statement, state, entry=None):
+            calls, ends = own_calls[entry], own_ends[entry]
             if isinstance(statement, (ir.Call, ir.TailCall)):
                 for target in call_targets(statement):
+                    callees[entry].add(target)
                     found = calls.setdefault(target, {})
                     for index in registers.get(target, (set(), set()))[0]:
                         found[index] = found.get(index, FULL) & state.get(index, 0)
@@ -317,11 +323,24 @@ def across(functions, signatures, context, call_results, closed, rounds=100, wri
                     found[index] = found.get(index, FULL) & bits
 
         for entry, function in functions.items():
+            if entry not in dirty:
+                continue
+            own_calls[entry], own_ends[entry], callees[entry] = {}, {}, set()
             analysis = KnownBits(function, signatures[entry].results, context, call_results[entry],
                                  passed.get(entry), handed)
             analysis.params = registers[entry][0]
             analysis.observe = lambda statement, state, entry=entry: observe(statement, state, entry)
             analysis.run(rewrite=False)
+        calls, ends = {}, {}
+        for entry in functions:
+            for target, found in own_calls[entry].items():
+                merged = calls.setdefault(target, {})
+                for index, bits in found.items():
+                    merged[index] = merged.get(index, FULL) & bits
+            for key, found in own_ends[entry].items():
+                merged = ends.setdefault(key, {})
+                for index, bits in found.items():
+                    merged[index] = merged.get(index, FULL) & bits
         new_passed = {target: {index: bits for index, bits in found.items() if bits}
                       for target, found in calls.items() if target in functions and target not in closed}
         new_handed = {entry: {index: bits for index, bits in found.items() if bits} for entry, found in ends.items()}
@@ -329,6 +348,9 @@ def across(functions, signatures, context, call_results, closed, rounds=100, wri
         new_handed = {entry: found for entry, found in new_handed.items() if found}
         if new_passed == passed and new_handed == handed:
             return passed, handed
+        changed = {entry for entry in set(passed) | set(new_passed) if passed.get(entry) != new_passed.get(entry)}
+        results = {entry for entry in set(handed) | set(new_handed) if handed.get(entry) != new_handed.get(entry)}
+        dirty = changed | {entry for entry in functions if callees[entry] & results}
         passed, handed = new_passed, new_handed
     raise RuntimeError("the bits known across calls do not settle")
 

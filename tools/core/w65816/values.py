@@ -265,6 +265,14 @@ class Evaluator:
             if a.is_const:
                 if self.rom_address(a.const):
                     return Lin(self.cartridge.read8(a.const))
+                offset = wram(a)
+                if offset is not None and offset < 0x2000:
+                    # (a byte of the low 8 KB the window stored through an unknown data bank, which every bank
+                    # that has them reads the same: International Superstar Soccer Deluxe's 8CA863, STA $142C,
+                    # then JML ($142C))
+                    for key, stored in self.addresses.items():
+                        if set(stored.terms) == {("DB",)} and stored.const & 0xFFFF == offset:
+                            return memory[key]
                 return sym("ram", a.const)
             return Lin(0, {("tb", a.key()): 1})
         name, args, bits = node.name, node.args, node.bits

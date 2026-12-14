@@ -34,7 +34,7 @@ and there are at most 256 entries.
 """
 from dataclasses import dataclass, field
 
-from . import analysis, cartridge, values
+from . import analysis, cartridge, lift, values
 from . import disassembler as dis
 
 MAX_ENTRIES = 256
@@ -50,8 +50,10 @@ class Discovery:
     unresolved: dict = field(default_factory=dict)     # jump address -> why
     kinds: dict = field(default_factory=dict)          # jump address -> 'constant', 'table', 'table call'
     stack_slots: set = field(default_factory=set)      # (mode, value) of what code loads S from (stack_slots)
+    scheduler_slots: set = field(default_factory=set)  # (mode, value) of the scheduler's own S (scheduler_slot)
     # returns used as jumps to an address their own code pushed, on the stack it had (no TCS or TXS before them)
     pushed_returns: set = field(default_factory=set)
+    computed_returns: set = field(default_factory=set)     # (returns to an address read from RAM, pushed: no targets)
     # the canonical addresses of the entries of the ROM tables jumps were read through: no target is there
     table_bytes: set = field(default_factory=set)
     rounds: int = 0
@@ -61,7 +63,7 @@ LOCAL_STEPS = 4000     # instructions a save of S is followed for the load of it
 # Superstar Soccer Deluxe's fills of buffers by pushes reach their LDA $04, TCS some thousand instructions on
 
 
-def stack_slots(result, preds, canonical=None, mem=None):
+def stack_slots(result, preds, canonical=None, mem=None, schedulers=None):
     """The operands code loads S from: LDA slot right before TCS ((mode, value), mode as the disassembler names it).
     A thread's saved stack: code that stores S into one leaves its thread (analysis.analyze). Not a slot at a fixed
     address that a function stores S into and loads back itself (local_slot): that is the function's own S, put
@@ -74,8 +76,60 @@ def stack_slots(result, preds, canonical=None, mem=None):
             load = result.instructions.get(before)
             if load is not None and load.mnemonic == "lda" and load.operand.mode != "immediate":
                 slots.setdefault((load.operand.mode, load.operand.value), set()).add(before)
-    return {slot for slot, loads in slots.items()
+    kept = {slot for slot, loads in slots.items()
             if canonical is None or not local_slot(result, preds, canonical, slot, loads, mem)}
+    scheduler = {slot for slot in kept if mem is not None and scheduler_slot(result, preds, slot, kept, mem)}
+    if schedulers is not None:
+        schedulers |= scheduler
+    return kept - scheduler
+
+
+SCHEDULER_STEPS = 12
+
+
+def scheduler_slot(result, preds, slot, slots, mem):
+    """Whether the slot holds the S of the code that switches threads, not a thread's: every store of S into it
+    (TSC, STA slot) is followed, within a few instructions straight on, by a switch to another slot (LDA slot,
+    TCS); the threads go back with LDA slot, TCS, and the scheduler goes on there with what it pushed (Goof
+    Troop's 0080D4: TSC, STA $0025, LDA $0052,Y, TCS; its threads' LDA $0025, TCS at 008124 and 00816A). The
+    stores and the loads are then the scheduler's own S, saved and given back, around a switch (nothing pushed or
+    pulled between the store and the switch: the S it saves is the one it has at the switch, which the C's switch,
+    a call, comes back with)."""
+    mode, value = slot
+    if mode not in ("absolute", "direct", "long"):
+        return False
+    stores = [address for address, instruction in result.instructions.items()
+              if instruction.mnemonic == "sta" and instruction.operand.value == value
+              and instruction.operand.mode in ("absolute", "direct", "long")
+              and any(result.instructions.get(before) is not None and result.instructions[before].mnemonic == "tsc"
+                      for before in preds.get(address, ()))]
+    if not stores:
+        return False
+    for store in stores:
+        instruction = result.instructions[store]
+        m, x = instruction.m, instruction.x
+        address, loaded, switches = next_of(instruction), None, False
+        for _ in range(SCHEDULER_STEPS):
+            if m is None or x is None:
+                break
+            step = result.instructions.get(address) or dis.decode(mem, address, m, x)
+            if step.mnemonic == "lda" and (step.operand.mode, step.operand.value) in slots \
+                    and step.operand.value != value:
+                loaded = step
+            elif step.mnemonic == "tcs":
+                switches = loaded is not None
+                break
+            elif step.mnemonic in ("rep", "sep"):
+                bits = step.operand.value
+                m = (step.mnemonic == "sep") if bits & 0x20 else m
+                x = (step.mnemonic == "sep") if bits & 0x10 else x
+            if step.flow != dis.FLOW_NORMAL or step.mnemonic in ("plp", "xce", "sta", "txs") \
+                    or step.mnemonic.startswith(("ph", "pl")) or step.mnemonic == "pea":
+                break       # (nothing pushed or pulled between: the S saved is the S at the switch)
+            address = next_of(step)
+        if not switches:
+            return False
+    return True
 
 
 def local_slot(result, preds, canonical, slot, loads, mem=None):
@@ -420,16 +474,69 @@ class Cells(dict):
     indexed = frozenset()
 
 
+def nested_table(cart, mem, value):
+    """The addresses a value read from a ROM table at an offset read from another ROM table may be: the inner
+    table's entries in order, each the place of an address in the outer one, up to where the inner table's first
+    entry points (the outer table's data follows it) or to an address that is no code (International Superstar
+    Soccer Deluxe's 8CA850: LDA $8CBEB8,X; TAX; LDA $8C0000,X ... JML through what that read)."""
+    if not value.terms or any(s[0] != "tb" for s in value.terms):
+        return []
+    outer, inner = {}, {}
+    for s in value.terms:
+        address = values.Lin(s[1][0], dict(s[1][1]))
+        if not address.terms or any(k[0] != "tb" for k in address.terms):
+            return []
+        outer[s] = address
+        for k in address.terms:
+            inner[k] = values.Lin(k[1][0], dict(k[1][1]))
+    index = {frozenset(a.terms.items()) for a in inner.values()}
+    if len(index) != 1:
+        return []
+    (index,) = index
+    if not index or any(k[0] not in ("ram", "A", "X", "Y") for k, _ in index):
+        return []
+    stride = min(c for _, c in index)
+    if stride not in (1, 2, 3, 4) or any(cart.rom_offset(a.const) is None for a in inner.values()):
+        return []
+    base = min(a.const for a in inner.values())
+    targets, bound = [], None
+    for number in range(256):
+        if bound is not None and (base + stride * number) & 0xFFFF >= bound:
+            break
+        replacements = {}
+        for k, address in inner.items():
+            at = address.const + stride * number
+            if cart.rom_offset(at) is None:
+                return targets
+            replacements[k] = values.Lin(cart.read8(at))
+        target = value.const
+        for s, coefficient in value.terms.items():
+            at = values.substitute_symbols(outer[s], replacements).masked(24)
+            if not at.is_const or cart.rom_offset(at.const) is None:
+                return targets
+            target += coefficient * cart.read8(at.const)
+            if at.const >> 16 == base >> 16 and at.const & 0xFFFF > base & 0xFFFF:
+                bound = at.const & 0xFFFF if bound is None else min(bound, at.const & 0xFFFF)
+        target &= 0xFFFFFF
+        if not plausible(cart, target) or not runs_as_code(cart, mem, target):
+            break
+        targets.append(target)
+    return targets
+
+
 class Writers:
     """Resolves values made of RAM bytes from the code that writes them (see the module's notes)."""
 
-    def __init__(self, cart, mem, evaluator, result, preds, entries, code):
+    def __init__(self, cart, mem, evaluator, result, preds, entries, code, dispatch=None):
         self.cart, self.mem, self.evaluator, self.result = cart, mem, evaluator, result
         self.preds, self.entries, self.code = preds, entries, code
+        self.dispatch = dispatch if dispatch is not None else {}
         self.stores = None
         self.callers = None
+        self.successors = None
         self.cache = {}
         self.budget = 0
+        self.jump, self.jump_chain = None, ()
 
     def run(self, chain, flags):
         """The evaluator on a window, within the budget; False when spent or the lift fails."""
@@ -442,15 +549,28 @@ class Writers:
             return False
         return True
 
-    def targets(self, target, bank):
-        """Code addresses a jump with this target Lin may go to."""
+    def targets(self, target, bank, jump=None, chain=(), at_entry=False):
+        """Code addresses a jump with this target Lin may go to ('jump' and its window 'chain': for a pointer in
+        the direct page the code it jumps to runs with, dp_writes)."""
         constants, tables = set(), []
         self.budget = BUDGET
-        self.resolve(target, bank, 0, constants, tables)
+        if (jump, tuple(chain)) != (self.jump, self.jump_chain):
+            self.cache = {}
+        self.jump, self.jump_chain = jump, tuple(chain)
+        if chain and any(s[0] in ("A", "X", "Y") for s in target.terms):
+            # (a pointer the window stores from a register and jumps through: the register, and the bytes the
+            # window did not store, from each path into it (International Superstar Soccer Deluxe's 00B427,
+            # STA $142C after paths meet, then JML ($142C)))
+            for found in self.from_sources({None: target}, list(chain), at_entry, {}, jump):
+                self.resolve(found[None], bank, 0, constants, tables)
+        else:
+            self.resolve(target, bank, 0, constants, tables)
         found = set(constants)
         for d, table_bank in tables:
             found.update(read_dispatch(self.cart, d, self.code, None, table_bank))
-        return sorted(t for t in found if plausible(self.cart, t))
+        # (a code address as the program names it: a fast ROM's banks $80-$FF as their mirrors $00-$7F
+        # (International Superstar Soccer Deluxe's tasks, their banks stored as $85))
+        return sorted({self.cart.canonical(t) for t in found if plausible(self.cart, t)})
 
     def resolve(self, value, bank, depth, constants, tables):
         value = value.masked(24)
@@ -472,6 +592,10 @@ class Writers:
             return
         if depth > MAX_DEPTH:
             return
+        if any(s[0] == "dp" for s in value.terms):
+            for written in self.dp_writes(value):
+                self.resolve(values.substitute_symbols(value, written), bank, depth + 1, constants, tables)
+            return
         d = values.classify(value, False)
         if d is not None and d.table is None:
             constants.update(d.targets)
@@ -485,6 +609,10 @@ class Writers:
                 if base is not None and self.cart.rom_offset(base) is not None:
                     tables.append((d, bank))
                     return
+        nested = nested_table(self.cart, self.mem, value)
+        if nested:
+            constants.update(nested)
+            return
         cells = ram_cells(self.cart, value)
         if cells is None:
             return
@@ -542,19 +670,73 @@ class Writers:
                                 and "_y" not in mode:
                             continue
                     written[offset] = self.evaluator.memory[key]
-                if not all(offset in written for offset in cells.values()):
+                found = {s: written[o] for s, o in cells.items() if o in written}
+                from_registers = any(k[0] in ("A", "X", "Y") for v in found.values() for k in v.terms)
+                if len(found) < len(cells) and not (found and from_registers):
                     continue
-                found = {s: written[o] for s, o in cells.items()}
-                if any(k[0] in ("A", "X", "Y") for v in found.values() for k in v.terms):
-                    yield from self.from_sources(found, chain, at_entry)
+                if at_entry and len(found) == len(cells) and any(on_stack(s) for v in found.values() for s in v.terms):
+                    # (bytes read from the stack at the routine's entry: its return address, or past it, the
+                    # bytes its callers' calls pushed or found there; from each call to it)
+                    yield from self.through_calls(found, chain, 0)
+                    break
+                if from_registers:
+                    # (the bytes it did not write may come from the windows before it, which set the registers:
+                    # a jump's pointer whose low word is stored after paths meet, its bank on each path before
+                    # (International Superstar Soccer Deluxe's 00B427 and 00B40B or 00B421))
+                    yield from self.from_sources(found, chain, at_entry, cells, store)
                 else:
                     yield found
                 break
 
-    def from_sources(self, found, chain, at_entry):
+    def through_calls(self, found, chain, depth):
+        """What a window that starts at a routine's entry wrote from the stack it found there (on_stack()), with
+        those bytes taken from each call to the routine: the return address the call pushed, and past it what the
+        caller's own window had there, up to MAX_CALLERS_DEEP callers up. A routine that reads its caller's return
+        address and stores it plus two is how a script sleeps: it goes on after the call's two bytes when the
+        address is jumped to (International Superstar Soccer Deluxe's 05865A, LDA 3,S; INA; INA; STA $1446,
+        called by 058670, whose callers' code after them runs only from there)."""
+        if self.callers is None:
+            self.callers = call_sites(self.result)
+        for site in sorted(self.callers.get(chain[0], ()))[:MAX_WRITERS]:
+            if self.result.instructions[site].mnemonic not in ("jsr", "jsl"):
+                continue
+            source_chain, source_entry = window(self.result, self.preds, self.entries, site)
+            for flags in flag_choices(self.result, source_chain):
+                if not self.run(source_chain, flags):
+                    continue
+                s = self.evaluator.regs[lift.S]         # (where the callee starts: past the return address)
+                memory = self.evaluator.memory
+                replacements = {}
+                for v in found.values():
+                    for symbol in v.terms:
+                        if symbol[0] == "ret":
+                            offset = 1 + symbol[1]
+                        elif on_stack(symbol):
+                            const, terms = symbol[1]
+                            offset = const
+                        else:
+                            continue
+                        # (S plus a small step either way, as the evaluator keys the stack's bytes: the step
+                        # wrapped in 24 bits)
+                        step = ((s.const + offset + 0x800000) & 0xFFFFFF) - 0x800000
+                        step = ((step + 0x8000) & 0xFFFF) - 0x8000
+                        address = values.Lin(step, {k: v for k, v in s.terms.items()}).masked(24)
+                        known = memory.get(address.key())
+                        replacements[symbol] = known if known is not None else values.Lin(0, {("tb", address.key()): 1})
+                complete = {key: values.substitute_symbols(v, replacements) for key, v in found.items()}
+                if source_entry and depth + 1 < MAX_CALLERS_DEEP and any(
+                        on_stack(symbol) for v in complete.values() for symbol in v.terms):
+                    yield from self.through_calls(complete, source_chain, depth + 1)
+                else:
+                    yield complete
+                break
+
+    def from_sources(self, found, chain, at_entry, cells=None, store=None):
         """What a window wrote from the registers it starts with (A, X, Y), with them taken from each path into
         where it starts: at a routine's entry, the calls to it and the jumps into it (JMP to a routine that ends
-        with RTS: Mega Man X sets a task's code in A and calls, or jumps to, the same routine)."""
+        with RTS: Mega Man X sets a task's code in A and calls, or jumps to, the same routine). With 'cells', the
+        bytes the window did not write are taken from what each of those windows wrote; 'store', the store that
+        wrote the others."""
         if self.callers is None:
             self.callers = call_sites(self.result)
         sources = set(self.preds.get(chain[0], ()))
@@ -568,8 +750,163 @@ class Writers:
                 replacements = {}
                 for number, name in enumerate(("A", "X", "Y")):
                     replacements.update(values.register_bytes(name, self.evaluator.regs[number]))
-                yield {s: values.substitute_symbols(v, replacements) for s, v in found.items()}
+                complete = {s: values.substitute_symbols(v, replacements) for s, v in found.items()}
+                if cells is not None:
+                    before = {}
+                    for key, address in self.evaluator.addresses.items():
+                        offset = values.wram(address)
+                        if offset is not None:
+                            before[offset] = self.evaluator.memory[key]
+                    for s, offset in cells.items():
+                        if s not in complete and offset in before:
+                            complete[s] = before[offset]
+                    if len(complete) < len(cells) + (None in complete):
+                        continue
+                    # (and the RAM bytes they read that the window before wrote)
+                    written = {}
+                    for v in complete.values():
+                        for k in v.terms:
+                            if k[0] == "ram" and values.wram(values.Lin(k[1])) in before:
+                                written[k] = before[values.wram(values.Lin(k[1]))]
+                    complete = {s: values.substitute_symbols(v, written) for s, v in complete.items()}
+                    complete = self.in_direct_page(complete, source_chain, store)
+                yield complete
                 break
+
+    def in_direct_page(self, found, chain, store):
+        """Bytes a window read from the direct page it set (PLD, TCD) and that the jump's own window stores as
+        its pointer, with D as it is at the jump, as ("dp", offset): the jump goes to code that runs with that D,
+        which writes the pointer there (dp_writes). International Superstar Soccer Deluxe's task scheduler at
+        00B402 takes each task's D (PLD), reads its resume address at $38 and $3A, and jumps to it at 00B42A;
+        the task stores the next one there (LDA #next; STA $38; RTL)."""
+        sets_d = ("tcd", "pld")
+        if store not in self.jump_chain or not any(self.result.instructions[a].mnemonic in sets_d for a in chain):
+            return found
+        if any(self.result.instructions[a].mnemonic in sets_d for a in self.jump_chain):
+            return found
+        d = self.evaluator.regs[lift.D]
+        replacements = {}
+        for value in found.values():
+            for s in value.terms:
+                if s[0] == "ram":
+                    address = values.Lin(s[1])
+                elif s[0] == "tb":
+                    address = values.Lin(s[1][0], dict(s[1][1]))
+                else:
+                    continue
+                offset = address + d.scale(-1)
+                if offset.is_const and 0 <= offset.const < 0x100:
+                    replacements[s] = values.sym("dp", offset.const)
+        if not replacements:
+            return found
+        return {s: values.substitute_symbols(v, replacements) for s, v in found.items()}
+
+    def dp_writes(self, value):
+        """For a pointer in the direct page of the code a jump goes to (in_direct_page): what that code stores
+        there, and the routines it calls, from each target the jump has, up to where it changes D, a byte it does
+        not store keeping the
+        target's own (a task that stores its next step's address alone goes on in its own bank); and what code
+        anywhere stores whole through an index at those offsets, a direct page given as X or Y (a task made by
+        storing its first step's address in its block: International Superstar Soccer Deluxe's A4D4A3,
+        TYA; STA $0038,X; PLA; STA $003A,X, called with the address in A and its bank in X)."""
+        if any(s[0] != "dp" for s in value.terms):
+            return
+        cells = {s: s[1] for s in value.terms}
+        if self.successors is None:
+            self.successors = {}
+            for address, before in self.preds.items():
+                for previous in before:
+                    self.successors.setdefault(previous, set()).add(address)
+        stores = {}             # store -> (the code it is in, the target whose bytes it keeps, or None)
+        for target in sorted({t[0] for t in self.dispatch.get(self.jump, ())}):
+            reached, work = set(), [self.cart.canonical(target)]
+            while work:
+                address = work.pop()
+                instruction = self.result.instructions.get(address)
+                if address in reached or instruction is None or instruction.mnemonic in ("tcd", "pld", "xce"):
+                    continue
+                reached.add(address)
+                if instruction.flow == dis.FLOW_CALL:
+                    # (on into the routine it calls, which runs with the same D: a task's routines that store its
+                    # next step, International Superstar Soccer Deluxe's 858670)
+                    work.append(address + instruction.length)
+                    if instruction.target is not None and self.cart.canonical(instruction.target) is not None:
+                        work.append(self.cart.canonical(instruction.target))
+                elif instruction.flow != dis.FLOW_RETURN:
+                    work.extend(self.successors.get(address, ()))
+            for address in reached:
+                instruction = self.result.instructions[address]
+                if instruction.mnemonic in STORES and instruction.operand is not None \
+                        and instruction.operand.mode == "direct" and instruction.operand.value in cells.values():
+                    stores.setdefault(address, (reached, target))
+        for address, instruction in self.result.instructions.items():
+            if instruction.mnemonic in STORES and instruction.operand is not None \
+                    and instruction.operand.mode in ("absolute_x", "absolute_y") \
+                    and instruction.operand.value in cells.values():
+                stores.setdefault(address, (None, None))
+        later = []
+        for address in sorted(stores)[:MAX_WRITERS]:
+            reached, target = stores[address]
+            chain, at_entry = window(self.result, self.preds, self.entries, address)
+            if reached is not None:
+                while chain and chain[0] not in reached:
+                    chain, at_entry = chain[1:], False
+            for flags in flag_choices(self.result, chain):
+                if not self.run(chain, flags):
+                    continue
+                written = {}
+                for key, a in self.evaluator.addresses.items():
+                    by = self.result.instructions.get(self.evaluator.stored_by.get(key))
+                    if by is None or by.operand is None or by.mnemonic not in STORES:
+                        continue
+                    if reached is not None and by.operand.mode == "direct" and a.is_const:
+                        offset = a.const
+                    elif reached is None and by.operand.mode in ("absolute_x", "absolute_y"):
+                        # (the byte's place in the store: the address less the store's own first byte's)
+                        first = [b for k, b in self.evaluator.addresses.items()
+                                 if self.evaluator.stored_by.get(k) == self.evaluator.stored_by.get(key)]
+                        low = min(b.const for b in first)
+                        offset = by.operand.value + a.const - low
+                    else:
+                        continue
+                    if offset in cells.values():
+                        written[offset] = self.evaluator.memory[key]
+                found = {s: written[o] for s, o in cells.items() if o in written}
+                if target is not None:
+                    for s, coefficient in value.terms.items():
+                        if s not in found and coefficient in (1, 0x100, 0x10000):
+                            found[s] = values.Lin((target >> (coefficient.bit_length() - 1)) & 0xFF)
+                if len(found) < len(cells):
+                    break
+                if any(k[0] in ("A", "X", "Y") for v in found.values() for k in v.terms):
+                    later.append((found, chain, at_entry))
+                elif all(v.is_const for v in found.values()):
+                    yield found
+                else:
+                    later.append((found, None, None))
+                break
+        # (the values that need more than the window, after all those it gives whole: the windows they lead to
+        # may spend the budget (a task resumed where a routine two calls down saved its return address,
+        # International Superstar Soccer Deluxe's 85865A, LDA $3,S))
+        for found, chain, at_entry in later:
+            if chain is None:
+                yield found
+            else:
+                yield from self.from_sources(found, chain, at_entry)
+
+
+MAX_CALLERS_DEEP = 4     # (Writers.through_calls: callers up from a routine that reads the stack it found)
+
+
+def on_stack(symbol):
+    """Whether a Values symbol is a byte of the stack a window found at a routine's entry: its return address
+    ("ret"), or a byte read past it, at S plus a constant."""
+    if symbol[0] == "ret":
+        return True
+    if symbol[0] != "tb":
+        return False
+    terms = dict(symbol[1][1])
+    return bool(terms) and terms == values.word("S").terms
 
 
 def call_sites(result):
@@ -706,9 +1043,10 @@ def discover(cart, max_rounds=64, labels=frozenset(), data=frozenset(), entry_ba
             return True
         return False
 
-    def again(jump, targets, pointer=False):
+    def again(jump, targets, pointer=False, partial=False):
         """Takes a jump's targets: added to those it had, or once settled, in their place; whether they changed.
-        'pointer': targets that writers of a RAM pointer give, not read from a table."""
+        'pointer': targets that writers of a RAM pointer give, not read from a table; 'partial': targets found
+        before the writers' budget ran out, which are added to those it had even once settled."""
         instruction = found.result.instructions[jump]
         if rom_table(jump):
             # (JMP or JSR (table,X) in the ROM: no target past the table's end, where code starts or where one of
@@ -726,7 +1064,7 @@ def discover(cart, max_rounds=64, labels=frozenset(), data=frozenset(), entry_ba
         targets = [t for t in targets if runs_as_code(cart, mem, *t)
                    and not (pointer and cart.canonical(t[0]) in found.table_bytes)]
         before = set(found.dispatch.get(jump, ()))
-        after = set(targets) if settled else before | set(targets)
+        after = set(targets) if settled and not partial else before | set(targets)
         if settled:
             # (a jump whose targets come back to a set they had once settled goes round: the targets of one jump
             # make code of another's table, which cuts that table short, and so on; it keeps all of them
@@ -742,13 +1080,17 @@ def discover(cart, max_rounds=64, labels=frozenset(), data=frozenset(), entry_ba
 
     for found.rounds in range(1, max_rounds + 1):
         result = analysis.analyze(mem, cart.entries(), cart.canonical, found.table_calls, labels, data,
-                                  found.dispatch, frozenset(found.stack_slots))
+                                  found.dispatch, frozenset(found.stack_slots), frozenset(found.scheduler_slots))
         found.result = result
         code = result.code_bytes()
         preds = predecessors(result)
         entries = {key[0] for key in result.functions}
         changed = False
-        slots = stack_slots(result, preds, cart.canonical, mem)
+        schedulers = set()
+        slots = stack_slots(result, preds, cart.canonical, mem, schedulers)
+        if schedulers - found.scheduler_slots:
+            found.scheduler_slots |= schedulers
+            changed = True
         if slots != found.stack_slots:
             # (in place of the last round's: a slot that more code shows to be a function's own goes, and the
             # analysis then follows the code after the store into it; a set of slots that comes back keeps all)
@@ -758,7 +1100,7 @@ def discover(cart, max_rounds=64, labels=frozenset(), data=frozenset(), entry_ba
             if slots != found.stack_slots:
                 found.stack_slots = set(slots)
                 changed = True
-        writers = Writers(cart, mem, evaluator, result, preds, entries, code)
+        writers = Writers(cart, mem, evaluator, result, preds, entries, code, found.dispatch)
         candidates = list(result.indirect)
         candidates += [a for a, i in result.instructions.items()
                        if i.mnemonic in ("rts", "rtl", "rti") and a not in result.indirect]
@@ -779,8 +1121,14 @@ def discover(cart, max_rounds=64, labels=frozenset(), data=frozenset(), entry_ba
                 continue
             tried[jump] = signature
             instruction = result.instructions[jump]
+            # (what a long call made by hand pushed before its jump is that call's return address, which its target
+            # pulled: no address for a return after it, analysis.analyze hand_calls)
+            own = chain[:-1]
+            for position, address in enumerate(own):
+                if address in result.hand_calls:
+                    own = own[position + 1:]
             if instruction.flow == dis.FLOW_RETURN and not any(
-                    result.instructions[a].mnemonic in PUSHES + ("tcs", "txs") for a in chain[:-1]):
+                    result.instructions[a].mnemonic in PUSHES + ("tcs", "txs") for a in own):
                 continue
             switched = any(result.instructions[a].mnemonic in ("tcs", "txs") for a in chain[:-1])
             if switched and instruction.flow == dis.FLOW_RETURN and restores_own_stack(
@@ -812,13 +1160,21 @@ def discover(cart, max_rounds=64, labels=frozenset(), data=frozenset(), entry_ba
                     found.unresolved.pop(jump, None)
                     changed = True
                 continue
+            found.computed_returns.discard(jump)
             if d is None:
                 if not isinstance(target, values.Lin) or (instruction.flow == dis.FLOW_RETURN and not switched):
+                    if instruction.flow == dis.FLOW_RETURN and isinstance(target, values.Lin) \
+                            and jump in found.pushed_returns and target.terms \
+                            and not any(s[0] == "S" or on_stack(s) for s in target.terms):
+                        # (a return to an address the code pushed from what it read, its own return address pulled
+                        # before: PLX; DEA; PHA; RTS with A read from RAM. Its caller goes on there, which the C
+                        # runs on the core (w65816/function.py; International Superstar Soccer Deluxe's 04FC6A))
+                        found.computed_returns.add(jump)
                     if instruction.flow != dis.FLOW_RETURN:
                         found.unresolved[jump] = f"target {target!r}"
                         changed |= table_only(jump, "table")
                     continue
-                targets = writers.targets(target, jump >> 16)
+                targets = writers.targets(target, jump >> 16, jump, chain, at_entry)
                 # (as for a table's RAM pointer below: no target in the middle of an instruction found (Turtles in
                 # Time's 05F4F5, whose writers' values include 05C020, inside the STA at 05C01F))
                 targets = [t for t in targets if cart.canonical(t) not in code.inside]
@@ -828,7 +1184,7 @@ def discover(cart, max_rounds=64, labels=frozenset(), data=frozenset(), entry_ba
                         changed |= table_only(jump, "table")
                     continue
                 targets = with_flags(run_flags, instruction, targets)
-                if again(jump, targets, pointer=True):
+                if again(jump, targets, pointer=True, partial=writers.budget <= 0):
                     found.kinds[jump] = "RAM pointer"
                     found.unresolved.pop(jump, None)
                     changed = True
@@ -871,7 +1227,7 @@ def discover(cart, max_rounds=64, labels=frozenset(), data=frozenset(), entry_ba
                         targets = read_dispatch(cart, d, code, None, bank, skip_unused=True,
                                                 entries=found.table_bytes, bound=later[0] if later else None)
                 if not targets and (instruction.flow != dis.FLOW_RETURN or switched):   # in RAM: who writes it
-                    targets = writers.targets(target, jump >> 16)
+                    targets = writers.targets(target, jump >> 16, jump, chain, at_entry)
                     kind = "RAM pointer"
                     # (a value no code stores whole, made of a byte the analysis took from every writer: MMX2's
                     # $A1 + $200 * a byte gave $C2A1, the operand of the BEQ at $C2A0; code jumped to starts
@@ -889,7 +1245,7 @@ def discover(cart, max_rounds=64, labels=frozenset(), data=frozenset(), entry_ba
                 found.unresolved[jump] = f"{kind}: no target read"
                 changed |= table_only(jump, "table")
                 continue
-            if again(jump, targets, pointer=kind == "RAM pointer"):
+            if again(jump, targets, pointer=kind == "RAM pointer", partial=kind == "RAM pointer" and writers.budget <= 0):
                 found.kinds[jump] = kind
                 found.unresolved.pop(jump, None)
                 changed = True

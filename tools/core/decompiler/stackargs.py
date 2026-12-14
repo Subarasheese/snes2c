@@ -534,9 +534,22 @@ class Model:
             for offset, size in self.layouts[self.key(target)]:
                 wanted[offset] = max(size, wanted.get(offset, 0))
         setup = []
+        pushes = getattr(call, "pushes", 0) if isinstance(call, ir.Call) else 0
+        returns_to = getattr(call, "return_address", None)
         for offset, size in sorted(wanted.items()):
             place = base + offset
-            if place >= start_of(function):
+            if BYTES and size == 1 and offset < pushes and returns_to is not None:
+                # (a byte of the return address the call itself pushes, which the callee, or a callee of its own,
+                # reads: International Superstar Soccer Deluxe's 058670, whose callee 05865A takes LDA 3,S and
+                # LDA 5,S, the address its caller goes on at, for the script to go on from there later)
+                value = ir.const((returns_to >> (8 * offset)) & 0xFF, 8)
+            elif BYTES and size == 1 and 0 <= place < start_of(function):
+                # (a byte of this function's own return address, which its callee reads past its own, unless the
+                # function pulled the address and pushed something else there)
+                value = self.pushed(function, place, place + size, block, upto)
+                if value is None:
+                    value = ir.Stack(place, 8)
+            elif place >= start_of(function):
                 value = compose([(place, size, ir.Stack(place, size * 8))], place, place + size)
             else:
                 value = self.pushed(function, place, place + size, block, upto)
@@ -546,7 +559,28 @@ class Model:
             statement = ir.SetReg(register_for(offset), handed(value))
             statement.origin = getattr(call, "origin", None)
             setup.append(statement)
-        return setup
+        # (the registers are one set for every function: an argument of this function's own that a setup hands on
+        # at another place is read before the setup that sets its register for the callee, where the bytes are
+        # ones: a callee that reads past its caller's return address takes the caller's first argument two or three
+        # places further than the caller does)
+        start = start_of(function)
+
+        def reads(statement):
+            return {register_for(node.offset) for node in ir.walk(statement.value)
+                    if isinstance(node, ir.Stack) and node.offset >= start}
+
+        ordered = []
+        left = list(setup)
+        while left:
+            free = next((statement for statement in left
+                         if not any(statement.index in reads(other) for other in left if other is not statement)),
+                        None)
+            if free is None:
+                ordered += left     # (each waits for another: as they came)
+                break
+            left.remove(free)
+            ordered.append(free)
+        return ordered
 
 
 def apply(functions):

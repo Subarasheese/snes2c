@@ -154,6 +154,13 @@ class SnesPrinter(emit.Printer):
             return cprint.Value(f"{HELPERS[name]}()", cprint.PRIMARY, True, "u32")
         if name in ("core_register", "core_flag"):
             return cprint.Value(f"{name}({args[0].value})", cprint.PRIMARY, True, "u32")
+        if name == "known_target":
+            return cprint.Value(f"known_target(0x{args[0].value:06X}u, {self.exact(args[1]).text})", cprint.PRIMARY,
+                                True, "u32")
+        if name == "unknown_target":
+            return cprint.Value("unknown_target()", cprint.PRIMARY, True, "u32")
+        if name == "core_left_caller":
+            return cprint.Value(f"core_left_caller({args[0].value})", cprint.PRIMARY, True, "u32")
         if name == "table_target":
             return cprint.Value(f"table_target({values})", cprint.PRIMARY, True, "u32")
         if name == "taken":
@@ -224,7 +231,14 @@ class SnesWriter(emit.FunctionWriter):
             return [f"stack_set({self.exact(args[0])});"]
         if name == "core_call":
             values = ", ".join(self.exact(arg) for arg in args[3:])
-            return [f"core_call(0x{args[0].value:06X}u, {args[1].value}, {args[2].value}, {values});"]
+            # (core_call_d: code that leaves another D, which the C takes after it)
+            call = "core_call_d" if getattr(statement, "leaves_d", False) else "core_call"
+            return [f"{call}(0x{args[0].value:06X}u, {args[1].value}, {args[2].value}, {values});"]
+        if name == "core_jump":
+            values = ", ".join(self.exact(arg) for arg in args[3:])
+            return [f"core_jump({self.exact(args[0])}, {args[1].value}, {args[2].value}, {values});"]
+        if name == "core_interrupt_state":
+            return [f"core_interrupt_state({', '.join(self.exact(arg) for arg in args)});"]
         if name == "thread_yield":
             values = ", ".join(self.exact(arg) for arg in args[1:])
             return [f"thread_yield(0x{args[0].value:06X}u, {values});"]

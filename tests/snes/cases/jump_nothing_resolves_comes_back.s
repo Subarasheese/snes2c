@@ -1,8 +1,9 @@
 ; quirk: a routine that ends by a jump through a pointer no analysis can follow (kept scrambled in RAM, put back by
-; quirk: EOR before the JMP (abs)): the core runs it, and it comes back by its target's RTS, so the loop after its
-; quirk: call in the caller is code, not a tail call
+; quirk: EOR before the JMP (abs)): the core runs the code it jumps to, which comes back by its RTS, so the loop
+; quirk: after the routine's call in the caller is code, not a tail call
 ; frames: 90
-; expect-c: core_call\(0x[0-9A-F]+u
+; expect-c: core_jump\(
+; forbid-c: core_call\(
 ; expect-c: for \(|while \(|do$
 
 POINTER     equ $0010

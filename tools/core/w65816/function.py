@@ -38,6 +38,7 @@ from . import lift
 VARIANT = 0x1000000          # a node's label: address + VARIANT x n, n its number among its address's nodes
 IDLE = 6                     # master cycles of an internal cycle
 STACK_VALUE = 35             # S's value where code reads it (decompiler/cpu.py W65816, decompiler/stack.py)
+LEFT_CALLER = 33             # whether a call returned past its caller too (decompiler/stack.py LEFT_CALLER)
 FLAG_NAMES = {"n": "s", "v": "ov", "z": "z", "c": "cy", "d": "d"}
 STATIC_FLAGS = ("m", "x", "e")
 
@@ -432,13 +433,14 @@ def in_work_ram(address):
     return bank in (0x7E, 0x7F) or ((bank & 0x7F) < 0x40 and low < 0x2000)
 
 
-def core_call(target, m, x, table_call=None, uses=None, pushes=0):
+def core_call(target, m, x, table_call=None, uses=None, pushes=0, leaves_d=False):
     """Statements that run code on the reference's core (code in RAM, or a function the decompiler cannot take):
     Effect core_call with the registers and flags the C has, and S as the code starts with it (STACK_VALUE, less
     the 'pushes' of the call it stands for: 0 where it is the function's own code, entered by a call already),
     then A, X, Y and the flags set from what the core leaves. With 'uses' ((registers and flags it reads, those it
     writes): a table-call routine's own code), only those it reads are handed over (0 for the others) and only
-    those it writes are set after."""
+    those it writes are set after. With 'leaves_d', the code sets D and leaves it so (Builder.leaves_d): the C
+    takes the D it left, and the runtime does not hold it to the one it was given."""
     reads, writes = uses[:2] if uses is not None else (None, None)
     kept = uses[2] if uses is not None and len(uses) > 2 else {}
     args = (ir.const(target, 32), ir.const(int(m), 1), ir.const(int(x), 1)) \
@@ -457,6 +459,10 @@ def core_call(target, m, x, table_call=None, uses=None, pushes=0):
         if pushes:
             stack = ir.op("sub", (stack, ir.const(pushes, stack.bits)), stack.bits)
         statements = [ir.Effect("core_call", args + (stack,))]
+        if leaves_d:
+            statements[0].leaves_d = True
+            statements.append(ir.SetReg(lift.D, ir.op("helper:core_register", (ir.const(3, 8),),
+                                                      lift.REGISTER_BITS[lift.D])))
     # (DB and D: the core keeps them, which the runtime checks; the passes then keep what they know of them. Code in
     # work RAM, which the decompiler does not see, may leave another DB: the C takes the one it left
     # (International Superstar Soccer Deluxe's routine at $0008, a block move, its caller's PLB after it))
@@ -495,6 +501,36 @@ def registers_back(banks=False):
     statements += [ir.SetFlag(name, ir.op("helper:core_flag", (ir.const(number, 8),), 1))
                    for number, name in enumerate(CORE_FLAGS) if name != "d"]
     return statements
+
+
+UNKNOWN_TARGET = 0xFFFFFFFF     # what the runtime's known_target gives for a target the C has no case for
+
+
+def core_jump(target, m, x, pushes=0, back=None, size=0):
+    """Statements that run on the core the code a jump through memory goes to where the decompiler does not know
+    the target ('target', a value): as core_call, which keeps D and DB (a task's state in International Superstar
+    Soccer Deluxe, called through the pointer its task keeps: the states the ROM alone does not show). 'back', the
+    return address the code finds above S ('size' bytes: the call's, or one pushed by hand), which the C kept in its
+    variables: the core writes it to the stack, where the code may read it (International Superstar Soccer Deluxe's
+    scripts that sleep read it: 05865A)."""
+    stack = ir.Reg(STACK_VALUE, lift.REGISTER_BITS[lift.S])
+    if pushes:
+        stack = ir.op("sub", (stack, ir.const(pushes, stack.bits)), stack.bits)
+    args = (target, ir.const(int(m), 1), ir.const(int(x), 1)) + register_arguments() + (stack,) + (
+        ir.const(back if back is not None else 0xFFFFFFFF, 32), ir.const(size if back is not None else 0, 32))
+    return [ir.Effect("core_jump", args)] + registers_back()
+
+
+def left_by_core(block, pops):
+    """A jump the core ran in place of the function's return (core_jump): the code may have pulled more than the
+    function's own return address and gone back past its caller, as a return that drops it does (PLA; RTS), which
+    the C learns from the runtime: LEFT_CALLER, for the caller to return at once too (decompiler/stack.py
+    link_caller_exits; International Superstar Soccer Deluxe's 04FE47, JMP (table,X) to code that returns to 0481E8,
+    past 04FC6B, which called it at 04FCC0)."""
+    left = ir.SetReg(LEFT_CALLER, ir.op("helper:core_left_caller", (ir.const(pops, 32),), 32))
+    left.origin = getattr(block.end, "origin", None)
+    block.statements.append(left)
+    block.end.left_by_core = True
 
 
 def stack_accesses(statement):
@@ -734,6 +770,17 @@ class Builder:
         function.blocks = {label: block for label, block in function.blocks.items() if label in reached}
         return function
 
+    def leaves_d(self, entry):
+        """Whether the function's own code sets D (TCD) and never pulls it back (PLD): it returns with another D
+        than it was called with (Goof Troop's 00F343, an object's wait: TCD with the object's address its caller
+        loaded, then RTS; the caller sets D again). The core, running it, leaves that D."""
+        names = set()
+        for node in self.program.bodies.get(entry, ()):
+            instruction = self.program.found.result.instructions.get(node[0])
+            if instruction is not None:
+                names.add(instruction.mnemonic)
+        return "tcd" in names and "pld" not in names
+
     def core_stub(self, entry):
         """A function the C cannot be written for (Unsupported): its code runs on the core from its entry until it
         returns, with the registers and flags the C has (core_call), as a call the stack pass refuses does."""
@@ -741,7 +788,7 @@ class Builder:
         function = Function(self.function_id(entry), self.program.entries[entry])
         block = Block(self.label(entry))
         block.addresses.append(address)
-        block.statements = core_call(address, m is not False, x is not False)
+        block.statements = core_call(address, m is not False, x is not False, leaves_d=self.leaves_d(entry))
         block.end = ir.Return()
         function.blocks[block.label] = block
         function.core_stub = True
@@ -940,6 +987,10 @@ class Builder:
             # there, and the code it goes to starts with SP past it, as the function had it before the push (Turtles
             # in Time's 0091FC into work RAM, and 03818B, LDA table,Y; PHA; RTS))
             drop_stack = False
+        computed = control.kind == "return" and address not in self.program.found.dispatch \
+            and address in getattr(self.program.found, "computed_returns", ()) and m is not None and x is not None
+        if computed:
+            drop_stack = False      # (the pull is the code's own, of the address it pushed: below)
         if instruction.mnemonic == "xce":
             # the mode switch: the analysis knows the carry it takes (CLC before it: native mode, the C's); the
             # runtime keeps the mode, and the carry takes the old E
@@ -962,10 +1013,19 @@ class Builder:
                 return value if isinstance(expression, ir.Reg) and expression.index == lift.S else None
             for statement in statements:
                 ir.map_statement(statement, as_value)
-        if address in self.result.thread_switches:
-            # a switch: S from the thread's slot, which the runtime turns into its thread (below)
+        if address in self.result.thread_switches or address in self.result.thread_ends \
+                or address in self.result.scheduler_backs:
+            # a switch: S from the thread's slot, which the runtime turns into its thread (below); a thread's end:
+            # the scheduler's S, which its own code goes on with; the scheduler taking back the S it saved right
+            # before its switch, which the C's switch (a call) comes back with: S as it was there (Goof Troop's
+            # 00816A, LDA $0025; TCS after the yield's store, for TSC; STA $0025 before the switch at 0080DA)
             statements = [statement for statement in statements
                           if not (isinstance(statement, ir.SetReg) and statement.index == lift.S)]
+            if address in self.result.scheduler_backs:
+                # (the board has S as the yield left it: the scheduler's again, for the interrupt handlers' C)
+                stack_set = ir.Effect("stack_set", (ir.Reg(STACK_VALUE, lift.REGISTER_BITS[lift.S]),))
+                stack_set.origin = address
+                statements = statements + [stack_set]
         for statement in statements:
             if isinstance(statement, ir.Effect) and statement.name in ("fetch", "idle", "idle_if", "check_int",
                                                                        "check_int_if", "implied"):
@@ -1022,6 +1082,17 @@ class Builder:
                 block.statements.append(stack_set)
         following = self.edges_of(node)
         kind = control.kind
+        if address in self.result.thread_ends:
+            # a thread's end (analysis.analyze): a yield that no switch resumes; the scheduler goes on after its
+            # switch with the code after this TCS (thread_site() is its address). The runtime frees the thread's C
+            # stack when the scheduler starts a thread with the same S again (snes_runtime.h)
+            self.flush(block)
+            effect = ir.Effect("thread_yield", (ir.const(address, 32),) + register_arguments()
+                               + (ir.Reg(STACK_VALUE, lift.REGISTER_BITS[lift.S]),))
+            effect.origin = address
+            block.statements.append(effect)
+            block.end = unreached()
+            return None
         if address in self.result.suspends:
             # a yield: the thread waits in its own C stack until a switch resumes it, then goes on (the resume's
             # code: analysis.analyze); the registers it has go to the scheduler, after its switch
@@ -1076,38 +1147,87 @@ class Builder:
                 subject = ir.op("helper:table_target", (ir.const(instruction.target, 32),
                                                         ir.trunc(lift.reg(lift.A), 16)), 32)
             cases = {}
+            # (a long call made by hand, analysis.analyze: a call as JSR (abs,X) is, whose return address the code
+            # pushed itself, three bytes the callee's RTL pulls)
+            hand = self.result.hand_calls.get(address) if control.address is not None else None
+
+            def returned(block_, returns):
+                """The end of a block that called one of the targets: on with the widths it returns with."""
+                if hand is not None:
+                    pulled = ir.SetReg(lift.S, ir.op("add", (lift.reg(lift.S), ir.const(3, 16)), 16))
+                    pulled.origin = address
+                    block_.statements.append(pulled)
+                after = sorted((node for node in following if returns is None or (node[1], node[2]) in returns),
+                               key=repr) or sorted(following, key=repr)
+                if not after:
+                    block_.end = ir.Return()
+                elif len(after) == 1 or len({node[0] for node in after}) != 1 \
+                        or any(None in node[1:] for node in after):
+                    block_.end = self.transfer(after[0])
+                else:
+                    block_.end = ir.Switch(ir.op("helper:mx_flags", (), 8),
+                                           {int(node[1]) * 2 + int(node[2]): self.transfer_label(function, node)
+                                            for node in after})
+
             for target in targets:
                 label = ("tail", target)
                 # (a target kept inside: code of this function, a jump to it; else a function, a tail call)
-                function.blocks[label] = Block(label, end=self.transfer(target) if kind != "call"
+                function.blocks[label] = Block(label, end=self.transfer(target) if kind != "call" and hand is None
                                                else ir.TailCall(self.function_id(target)))
                 if numbered is None:
                     cases[target[0]] = label
             for number, target in (numbered or {}).items():
                 cases[number] = ("tail", target)
-            if kind == "call" and control.address is not None:
+            if (kind == "call" or hand is not None) and control.address is not None:
                 # JSR (abs,X): each case a call, then on with the widths that callee returns with (one way, or a
                 # switch on the runtime's where it returns with either: the callee gives them, exit_widths)
                 for target in targets:
                     label = ("call", target, address)
-                    returns = self.result.exits.get(target)
-                    after = sorted((node for node in following if returns is None or (node[1], node[2]) in returns),
-                                   key=repr) or sorted(following, key=repr)
                     call = ir.Call(target=self.function_id(target))
-                    call.pushes = 2     # (JSR (abs,X): its return address, for S's value: stack.STACK_VALUE)
+                    # (JSR (abs,X): its return address, for S's value: stack.STACK_VALUE; pushed already by hand)
+                    call.pushes = 2 if hand is None else 0
+                    if hand is not None:
+                        # (the address the code pushed, as a JSL would have: for a callee that reads it)
+                        call.return_address = ((hand - 1) & 0xFFFF) | (program_bank & 0xFF0000)
+                    call.origin = address
                     block_ = Block(label, [call])
                     function.blocks[label] = block_
-                    if not after:
-                        block_.end = ir.Return()
-                    elif len(after) == 1 or len({node[0] for node in after}) != 1 \
-                            or any(None in node[1:] for node in after):
-                        block_.end = self.transfer(after[0])
-                    else:
-                        block_.end = ir.Switch(ir.op("helper:mx_flags", (), 8),
-                                               {int(node[1]) * 2 + int(node[2]): self.transfer_label(function, node)
-                                                for node in after})
+                    returned(block_, self.result.exits.get(target))
                     cases[target[0]] = label
             block.end = ir.Switch(subject, cases)
+            if control.address is not None and numbered is None \
+                    and self.program.found.kinds.get(address) == "RAM pointer" \
+                    and (kind in ("call", "jump")) and instruction.mnemonic in ("jmp", "jml", "jsr"):
+                # the pointer is one the game keeps in work RAM, and the code that writes it is not all the ROM
+                # shows: a target that is none of those found runs on the core, until it returns (as a call's does;
+                # a jump's returns for this function)
+                # (the switch is on what the runtime's known_target gives: the target where it is one of the cases,
+                # else UNKNOWN_TARGET, the case that runs it on the core; vectors.c has the cases for it)
+                core = Block(("core", address))
+                if hand is not None:
+                    back, size = ((hand - 1) & 0xFFFF) | (program_bank & 0xFF0000), 3
+                elif kind == "call":
+                    back, size = (address + 2) & 0xFFFF, 2
+                else:
+                    back, size = None, 0
+                for statement in core_jump(ir.op("helper:unknown_target", (), 32), m, x,
+                                           pushes=2 if kind == "call" else 0, back=back, size=size):
+                    statement.origin = address
+                    core.statements.append(statement)
+                if kind == "call" or hand is not None:
+                    returned(core, None)
+                else:
+                    core.end = ir.Return()
+                    core.end.origin = address
+                    core.end.pops = 3 if instruction.mnemonic == "jml" else 2
+                    left_by_core(core, core.end.pops)
+                    core.end.widths = None
+                function.blocks[core.label] = core
+                if not hasattr(function, "known_targets"):
+                    function.known_targets = {}
+                function.known_targets[address] = sorted(case for case in cases if isinstance(case, int))
+                cases[UNKNOWN_TARGET] = core.label
+                block.end.address = ir.op("helper:known_target", (ir.const(address, 32), subject), 32)
             if kind == "return" and instruction.mnemonic in ("rts", "rtl"):
                 # (a return used as a jump: what it pulls, the pull itself dropped as a return's is; where S stands
                 # at the function's start there, it is the function's return: stack.returns_through_slots)
@@ -1142,6 +1262,16 @@ class Builder:
                     statement.origin = address
                     block.statements.append(statement)
                 return next(iter(following), None) if len(following) == 1 else self.ended(block, following)
+            if target is None and control.address is not None and instruction.mnemonic == "jsr" \
+                    and m is not None and x is not None:
+                # a call through a table none of whose entries the decompiler could read: the core runs the entry
+                # the game takes, until it returns (International Superstar Soccer Deluxe's 00B508, JSR ($B519,X))
+                self.flush(block)
+                for statement in core_jump(canonical.expression(renamed(control.address, prefix)), m, x, pushes=2,
+                                           back=(address + 2) & 0xFFFF, size=2):
+                    statement.origin = address
+                    block.statements.append(statement)
+                return next(iter(following), None) if len(following) == 1 else self.ended(block, following)
             if target is None:
                 raise Unsupported(f"{address:06X}: {instruction.text}: a call with no target")
             callee = (target, m, x)
@@ -1163,6 +1293,21 @@ class Builder:
             if len(following) == 1:
                 return next(iter(following))
             return self.ended(block, following)
+        if kind == "return" and computed and instruction.mnemonic in ("rts", "rtl"):
+            # a return to an address the code pushed from what it read in RAM, its own return address pulled before
+            # (PLX; DEA; PHA; RTS): the code there is its caller's, which goes on at it instead of after the call.
+            # The core runs it, from S past what the return pulled, until it returns for the caller; the function
+            # then returns past its caller, SP two bytes up where it ends (decompiler/stack.py; International
+            # Superstar Soccer Deluxe's 04FC61, whose caller at 04F966 goes on at 04F956 when $3A says so)
+            self.flush(block)
+            for statement in core_jump(canonical.expression(renamed(control.address, prefix)), m, x):
+                statement.origin = address
+                block.statements.append(statement)
+            block.end = ir.Return()
+            block.end.origin = address
+            block.end.pops = 3 if instruction.mnemonic == "rtl" else 2
+            block.end.widths = int(m) << 1 | int(x)
+            return None
         if kind == "return":
             self.flush(block)
             block.end = ir.Return()
@@ -1179,6 +1324,21 @@ class Builder:
             self.flush(block)
             block.statements.append(ir.Effect(instruction.mnemonic, (ir.const(address, 32),)))
             block.end = unreached()
+            return None
+        if kind == "jump" and instruction.mnemonic == "jmp" and control.address is not None \
+                and m is not None and x is not None and not following:
+            # a jump through memory with no targets known (JMP (a), JMP (a,X)): the core runs the code it goes to,
+            # which returns for this function, as the analysis takes it to (analysis.analyze; International
+            # Superstar Soccer Deluxe's 0483BE, JMP ($83BF,X))
+            self.flush(block)
+            for statement in core_jump(canonical.expression(renamed(control.address, prefix)), m, x):
+                statement.origin = address
+                block.statements.append(statement)
+            block.end = ir.Return()
+            block.end.origin = address
+            block.end.pops = 2
+            left_by_core(block, 2)
+            block.end.widths = int(m) << 1 | int(x)
             return None
         if kind == "jump":
             raise Unsupported(f"{address:06X}: {instruction.text}: a jump through memory with no targets")

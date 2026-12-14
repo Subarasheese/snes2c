@@ -394,6 +394,24 @@ def accumulator_b_global(built, flow):
             return any_of(targets(statement), reads)
         return isinstance(statement, ir.Effect) and statement.name.startswith(("core_", "thread_"))
 
+    def yields(statement):
+        return isinstance(statement, ir.Effect) and statement.name == "thread_yield"
+
+    # A function that leaves B as it found it (it pushes A and pulls it back) but gives another B to the global on
+    # the way, for a call or a yield: its callers go on as if the global still had theirs. It takes B as it starts
+    # and gives it back before it returns (Goof Troop's yield at 008142: PHA with 16 bits, TSC, the other threads
+    # run, and the scheduler's resume pulls A back: B is the thread's again, in the global too).
+    restoring = set()
+    for entry, function in built.items():
+        if writes.get(entry, True):
+            continue
+        statements = [statement for block in function.blocks.values() for statement in block.statements]
+        if any(yields(statement) for statement in statements) \
+                or any(needs_b(statement) for statement in statements) and any(writes_high(statement)
+                                                                               for statement in statements):
+            restoring.add(entry)
+            reads[entry] = True
+
     def run(function, entry, label, block, synced, out, live_after=None):
         """The block from 'synced' (whether B in A is the global's): the state at its end; with 'out' (a list),
         its statements with B given and taken, into it ('live_after': what is live after each statement)."""
@@ -404,6 +422,8 @@ def accumulator_b_global(built, flow):
                 synced = True
             if out is not None:
                 out.append(statement)
+            if yields(statement):
+                synced = False      # (the other threads ran: the global's B is theirs)
             if isinstance(statement, ir.SetReg) and statement.index == A_REGISTER:
                 if from_core(statement):
                     synced = True
@@ -419,7 +439,7 @@ def accumulator_b_global(built, flow):
         end = block.end
         wanted = False
         if isinstance(end, ir.Return):
-            wanted = exits.get(entry, True)
+            wanted = exits.get(entry, True) or entry in restoring
         elif isinstance(end, ir.InterruptReturn):
             wanted = True
         elif isinstance(end, ir.TailCall):

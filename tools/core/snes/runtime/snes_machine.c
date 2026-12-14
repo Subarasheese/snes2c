@@ -325,14 +325,43 @@ void native_mode(void) { snes->cpu->e = false; }
 // an interrupt where a block starts, as LakeSnes takes it (cpu_runOpcode, cpu_doInterrupt): the read of the
 // interrupted instruction, an idle cycle, K, PC and P pushed, the vector read; then the handler's C, and RTI's I
 // and V (the C keeps V in the CPU, a global)
+static bool exact_stack;                // S is in a table the code fills: core_interrupt_state
+static uint32_t exact_state[10];
+static void core_enter(unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d, uint32_t db,
+	uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal);
+static uint32_t running_bank(uint32_t address);
+
 static void take_interrupt(uint32_t address)
 {
 	Cpu *cpu = snes->cpu;
 	const bool nmi = cpu->nmiWanted;
 	widths_at(address);
+	if (exact_stack)
+	{
+		// the interrupt and its handler on the core, from the registers the C has: K, PC, P and the handler's
+		// pushes go where S points, in the table; RTI brings the core back to this block with S where it was
+		const uint32_t *r = exact_state;
+		core_enter(cpu->mf, cpu->xf, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9]);
+		const uint8_t bank = (uint8_t)(running_bank(address) >> 16);
+		const uint16_t start = cpu->sp;
+		cpu->k = bank;
+		cpu->pc = (uint16_t)address;
+		cpu->intWanted = true;
+		do
+		{
+			cpu_runOpcode(cpu);
+			core_instructions++;
+			test_step();
+		} while (!(cpu->pc == (uint16_t)address && cpu->k == bank && cpu->sp == start));
+		return;
+	}
 	pending += access_time(address | code_banks) + 6 + 4 * access_time(0x000100) + 2 * access_time(nmi ? 0xffea : 0xffee);
 	const bool i = cpu->i, mf = cpu->mf, xf = cpu->xf, v = cpu->v;    // (RTI's P; V: the C's global, w65816/flags.py)
 	const uint16_t a = cpu->a;      // (B, the C's global: the interrupted code's, which the handler's C does not keep)
+	// (S as the interrupt found it, which RTI leaves: the handler's C may set the board's S (stack_set) and not put
+	// it back, where its code moved S and took it back from memory (International Superstar Soccer Deluxe's
+	// 00957B, called from its NMI); the next interrupt's handler takes its S from the board's (interrupt_stack))
+	const uint16_t sp = cpu->sp;
 	cpu->i = true;
 	cpu->d = false;
 	cpu->intWanted = false;
@@ -346,6 +375,7 @@ static void take_interrupt(uint32_t address)
 	cpu->i = i;
 	cpu->v = v;
 	cpu->a = a;
+	cpu->sp = sp;
 	cpu->mf = mf;
 	cpu->xf = xf;
 }
@@ -504,11 +534,20 @@ void machine_core_report(FILE *out)
 
 // the S the board keeps where the C sets it (a C function's own pushes stay in its variables); a call the core runs
 // from an S the C gives leaves it as the call found it (core_call, core_table_call)
-void stack_set(uint32_t s) { snes->cpu->sp = (uint16_t)s; }
+void stack_set(uint32_t s) { snes->cpu->sp = (uint16_t)s; exact_stack = false; }
+void core_interrupt_state(uint32_t a, uint32_t x_register, uint32_t y, uint32_t d, uint32_t db, uint32_t negative,
+	uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal, uint32_t s)
+{
+	const uint32_t state[10] = {a, x_register, y, d, db, negative, overflow, zero, carry, decimal};
+	memcpy(exact_state, state, sizeof exact_state);
+	snes->cpu->sp = (uint16_t)s;
+	exact_stack = true;
+}
 uint32_t interrupt_stack(void) { return (uint16_t)(snes->cpu->sp - 4); }
 
-void core_call(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d,
-	uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal, uint32_t s)
+static void core_run(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d,
+	uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal, uint32_t s,
+	bool leaves_d)
 {
 	Cpu *cpu = snes->cpu;
 	const uint16_t kept = cpu->sp;      // (the board's S: stack_set)
@@ -538,7 +577,107 @@ void core_call(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_
 		snes->ram[start] = above;
 	cpu->sp = s == CORE_STACK ? start : kept;
 	report_core(address, core_instructions - before);
+	core_leave(address, leaves_d ? cpu->dp : d, db, decimal);
+}
+
+void core_call(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d,
+	uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal, uint32_t s)
+{
+	core_run(address, m, x, a, x_register, y, d, db, negative, overflow, zero, carry, decimal, s, false);
+}
+
+void core_call_d(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d,
+	uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal, uint32_t s)
+{
+	core_run(address, m, x, a, x_register, y, d, db, negative, overflow, zero, carry, decimal, s, true);
+}
+
+static uint16_t last_jump_above;        // (how far above its start the last core_jump's code returned)
+static uint16_t last_jump_pulled;       // (and how many bytes that return pulled: 2 for RTS, 3 for RTL)
+// (more than its return pulled: the code had pulled bytes before it, its caller's return address. 'pops', what the
+// function's own return would pull, is not known for every function: one called by JSL ends with RTL)
+uint32_t core_left_caller(uint32_t pops) { (void)pops; return last_jump_above > last_jump_pulled; }
+
+// a jump the core runs from an S the C gives: the return address it goes back through is on the stack already (a
+// task's state jumped to by its scheduler, which pushed where the state returns to by hand), and the code may read
+// it (a script that sleeps reads its caller's return address and the bytes above it: International Superstar Soccer
+// Deluxe's 05865A). Nothing is pushed over it: the code runs until a return takes S above where it started with an
+// address that was there when it started (not one a call the code made pushed: a state that pulls before it calls,
+// whose callee's return takes S that high, International Superstar Soccer Deluxe's 04FDD6), and the C goes on from
+// there as the return would
+void core_jump(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d,
+	uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal, uint32_t s,
+	uint32_t back, uint32_t size)
+{
+	if (s == CORE_STACK)
+	{
+		core_call(address, m, x, a, x_register, y, d, db, negative, overflow, zero, carry, decimal, s);
+		return;
+	}
+	Cpu *cpu = snes->cpu;
+	const uint16_t kept = cpu->sp;
+	core_enter(m, x, a, x_register, y, d, db, negative, overflow, zero, carry, decimal);
+	const uint16_t start = (uint16_t)s;
+	const uint64_t before = core_instructions;
+	for (uint32_t i = 0; i < size; i++)     // (the return address the C kept in its variables)
+		if (((start + 1 + i) & 0xffff) < 0x2000)
+			snes->ram[(start + 1 + i) & 0xffff] = (uint8_t)(back >> (8 * i));
+	enum { SEEN = 0x40 };
+	uint8_t found[SEEN];                    // (the stack above S as the code finds it)
+	for (unsigned i = 0; i < SEEN; i++)
+		found[i] = snes->ram[(start + 1 + i) & 0x1fff];
+	cpu->sp = start;
+	cpu->k = (uint8_t)(running_bank(address) >> 16);
+	cpu->pc = (uint16_t)address;
+	for (;;)
+	{
+		const uint8_t opcode = snes_read(snes, ((uint32_t)cpu->k << 16) | cpu->pc);
+		cpu_runOpcode(cpu);
+		core_instructions++;
+		test_step();
+		const uint16_t above = (uint16_t)(cpu->sp - start);
+		if ((opcode == 0x60 || opcode == 0x6b || opcode == 0x40) && above >= 1 && above <= SEEN)
+		{
+			// (the bytes the return pulled, as they were when the code started)
+			const unsigned pulled = opcode == 0x60 ? 2 : opcode == 0x6b ? 3 : 4;
+			bool same = above >= pulled;
+			for (unsigned i = 0; same && i < pulled; i++)
+				same = snes->ram[(cpu->sp - i) & 0x1fff] == found[above - 1 - i];
+			if (same)
+			{
+				last_jump_above = above;
+				last_jump_pulled = (uint16_t)pulled;
+				break;
+			}
+		}
+	}
+	cpu->sp = kept;
+	report_core(address, core_instructions - before);
 	core_leave(address, d, db, decimal);
+}
+
+// (C written before such jumps were known has no table: weak references, null there)
+extern const uint32_t snes_known_targets[] __attribute__((weak));
+extern const unsigned snes_known_targets_count __attribute__((weak));
+
+static uint32_t last_unknown_target;
+uint32_t unknown_target(void) { return last_unknown_target; }
+
+uint32_t known_target(uint32_t site, uint32_t target)
+{
+	const unsigned count = &snes_known_targets_count ? snes_known_targets_count : 0;
+	const uint32_t wanted = canonical_address(target);
+	for (unsigned i = 0; i + 1 < count; i += 2 + snes_known_targets[i + 1])
+	{
+		if (snes_known_targets[i] != site)
+			continue;
+		for (unsigned k = 0; k < snes_known_targets[i + 2 - 1]; k++)
+			if (snes_known_targets[i + 2 + k] == wanted || snes_known_targets[i + 2 + k] == target)
+				return snes_known_targets[i + 2 + k];
+		break;
+	}
+	last_unknown_target = target;
+	return UNKNOWN_TARGET;
 }
 
 // a table call: the routine runs from the call, S as the C has it there, its return address (the table's) on the

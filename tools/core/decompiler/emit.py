@@ -2602,6 +2602,13 @@ class FunctionWriter:
             if statement.offset >= 0 and not (stack.STACK_ARGUMENTS and statement.offset >= cpu.current.return_address_bytes):
                 raise EmitError(f"{self.function.name}: writes its caller's stack at {statement.offset:+d}")
             name = self.slot_name(ir.Stack(statement.offset, statement.bits))
+            if name.startswith("(return_address") or name == "return_address" and statement.bits < 32:
+                # (bytes of the return address written, the ones its callers pass with it (slot_name): only those
+                # change; Goof Troop's 00D6C0, PLY PLY then PHD PHX into the same bytes, PLD PLX swapping D and X)
+                shift, mask = 8 * statement.offset, (1 << statement.bits) - 1
+                value = self.stored(statement.value, statement.bits, True)
+                return [f"return_address = (return_address & ~0x{mask << shift:X}u) | "
+                        f"(((uint32_t)({value}) & 0x{mask:X}u) << {shift});"]
             return [f"{name} = {self.stored(statement.value, statement.bits, True)};"]
         if isinstance(statement, ir.Store) and isinstance(statement.value, ir.Op)                 and statement.value.name in ("f.bits32", "f.bits64"):
             # a float or a double written to memory (floats.py): rounded to a float for a float's bytes

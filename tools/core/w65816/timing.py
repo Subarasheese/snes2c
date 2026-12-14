@@ -119,14 +119,26 @@ def cost(address, temps):
     return ("fast",) if fast else ("fixed", cycles)
 
 
+# the register S's value is in (decompiler/stack.py's STACK_VALUE), set by the driver
+STACK_VALUE = None
+
+
+def on_stack(address):
+    """Whether an access's address is S's value moved: the stack pass's for code that moved S into memory to fill a
+    table with pushes (stack.MOVED), whose pushes and pulls stay accesses. They were the stack's, which
+    w65816/function.py counted (International Superstar Soccer Deluxe's 0090F2, PHY PHY into the OAM buffer)."""
+    return STACK_VALUE is not None and any(isinstance(node, ir.Reg) and node.index == STACK_VALUE
+                                           for node in ir.walk(address))
+
+
 def accesses(statement):
     """The addresses of a statement's accesses besides the stack's (w65816/function.py counts those)."""
     found = []
     for expression in ir.statement_expressions(statement):
         for node in ir.walk(expression):
-            if isinstance(node, ir.Load):
+            if isinstance(node, ir.Load) and not on_stack(node.address):
                 found += [node.address] * (node.bits // 8)   # (each byte takes its time)
-    if isinstance(statement, ir.Store):
+    if isinstance(statement, ir.Store) and not on_stack(statement.address):
         found.append(statement.address)
         if statement.bits == 16:
             found.append(statement.address)    # (two bytes: both take their time)

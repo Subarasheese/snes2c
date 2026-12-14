@@ -15,9 +15,10 @@ works out, as a fixed point over the whole program:
 Values are followed through the registers, the temporaries and the stack slots (8 and 16 bits), and through calls
 by the summaries; anything else (memory, code in RAM, a computed value) is unknown. It is the same for any game.
 """
+from decompiler import parallel
 from v60 import ir
 
-from . import flags, lift
+from . import flags, lift, timing
 
 DECIMAL = "d"            # the decimal flag (SED, CLD, PLP), followed as DB and D are: games keep it clear
 TRACKED = (lift.DB, lift.D, DECIMAL)
@@ -209,8 +210,28 @@ class Banks:
         # None if anything else
         self.summaries = {entry: {r: frozenset({("entry", r)}) for r in TRACKED} for entry in functions}
         self.entries = {entry: {r: TOP for r in TRACKED} for entry in functions}
+        self.everywhere = {}                # (run: the registers that hold one constant everywhere)
+
+    def summary_of(self, entry):
+        return self.walk(entry, symbolic=True)[0]
+
+    def writes_of(self, entry):
+        """What the function's writes of DB, D and the decimal flag set them to (step, with self.writes)."""
+        self.writes = {r: set() for r in TRACKED}
+        self.walk(entry, symbolic=True)
+        return self.writes
+
+    def handed_of(self, entry):
+        return self.walk(entry, symbolic=False)[1]
 
     def run(self):
+        """The summaries, then the values each function is entered with (see the module's notes). Each round's walks
+        run in worker processes, from the summaries and entry values the round starts with: the same ones in the end,
+        which only grow, whatever order they are taken in (decompiler/parallel.py)."""
+        with parallel.Workers(self, ("summaries", "entries", "everywhere")) as workers:
+            return self.rounds(workers)
+
+    def rounds(self, workers):
         for _ in range(50):
             changed = False
             for entry, function in self.opaque.items():
@@ -218,8 +239,8 @@ class Banks:
                 if summary != self.summaries.get(entry):
                     self.summaries[entry] = summary
                     changed = True
-            for entry in self.functions:
-                summary = self.walk(entry, symbolic=True)[0]
+            entries = list(self.functions)
+            for entry, summary in zip(entries, workers.run("summary_of", entries)):
                 if summary != self.summaries[entry]:
                     self.summaries[entry] = summary
                     changed = True
@@ -227,9 +248,11 @@ class Banks:
                 break
         # a register every write of the program sets to one constant, or back to what it was on entry, holds that
         # constant everywhere (with its value at reset): also where an interrupt comes
-        self.writes = {r: set() for r in TRACKED}
-        for entry in self.functions:
-            self.walk(entry, symbolic=True)
+        writes = {r: set() for r in TRACKED}
+        for found in workers.run("writes_of", list(self.functions)):
+            for r in TRACKED:
+                writes[r] |= found[r]
+        self.writes = writes
         self.everywhere = {}
         for r in TRACKED:
             values = {normal(v) for v in self.writes[r]} - {("entry", r)}
@@ -248,14 +271,13 @@ class Banks:
                 self.entries[entry] = {r: ("const", RESET[r]) for r in TRACKED}
         for _ in range(100):
             handed = {}
-            for entry in self.functions:
-                if TOP in self.entries[entry].values():
-                    continue                # (not reached yet: it hands nothing)
-                if entry not in called and entry not in self.roots and entry != self.reset:
-                    # (nothing enters it: the C enters a function only by a call of the C, a vector or a thread's
-                    # start, and code the core runs runs its calls itself; its calls are never made)
-                    continue
-                for target, values in self.walk(entry, symbolic=False)[1]:
+            walked = [entry for entry in self.functions
+                      # (not reached yet: it hands nothing; or nothing enters it: the C enters a function only by a
+                      # call of the C, a vector or a thread's start, and code the core runs runs its calls itself)
+                      if TOP not in self.entries[entry].values()
+                      and (entry in called or entry in self.roots or entry == self.reset)]
+            for calls in workers.run("handed_of", walked):
+                for target, values in calls:
                     if target not in self.functions:
                         continue
                     seen = handed.setdefault(target, {r: TOP for r in TRACKED})
@@ -478,17 +500,25 @@ class Banks:
                 trial = dict(env)
                 trial[lift.DB] = ("const", candidate[1], 8)
                 trials.append(trial)
+            # (an address whose place costs another time than the address stays as the code has it: a long read of
+            # the ROM in a fast bank, which its canonical address, in the slow mirror, would time as 8 cycles
+            # (Goof Troop's 02B2A3, LDA $8AE500,X))
             places = set()
+            raw = set()
             for trial in trials:
                 found = evaluate(address, trial, temps, slots)
                 if found is None or found[0] != "const":
                     places = None
                     break
+                raw.add(found[1])
                 places.add(self.place(found[1]))
             if places is not None:
                 if len(places) != 1 or None in places:
                     return None
-                return ir.const(places.pop(), address.bits)
+                place = places.pop()
+                if any(timing.access_time(found) != timing.access_time(place) for found in raw):
+                    return None
+                return ir.const(place, address.bits)
             split = based_on_bank(address)
             if split is None:
                 return None
@@ -501,6 +531,8 @@ class Banks:
                     return None
                 low, high = self.place(found[1]), self.place(found[1] + reach)
                 if low is None or high is None or high - low != reach or (low >> 16) != (high >> 16):
+                    return None
+                if timing.access_time(found[1]) != timing.access_time(low):
                     return None
                 starts.add(low)
             if len(starts) != 1:

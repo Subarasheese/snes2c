@@ -15,7 +15,7 @@ No ROM, no generated C and no game data are in this repository. You need your ow
 
 ## Requirements
 
-- Python 3 (standard library only)
+- Python 3 (standard library only), or PyPy 3.12 or later, which is faster (see [Speed](#speed))
 - a C compiler (`cc`)
 - for the ports: CMake, Ninja and SDL3
 
@@ -62,6 +62,17 @@ Check it against the reference on every frame:
 game's interrupts save of the code they interrupt: in the C an interrupt comes only where a block starts.
 
 To make a native port of the C, see [tools/port/README.md](tools/port/README.md).
+
+### Speed
+
+A large game's decompile takes some minutes. Two things shorten it:
+
+- **PyPy.** The tools use only the standard library, so they run under [PyPy](https://pypy.org) 3.12 or later as
+  they are: put `pypy3` where the commands above say `python3`. It writes the same C about twice as fast.
+  `pypy3 tests/snes/run.py` runs the tests under PyPy too.
+- **Worker processes.** The data flow and the banks pass solve their functions in processes forked from the
+  decompiler, one per core less one, as many as the free memory holds copies of the decompiler. `SNES2C_WORKERS=N`
+  sets the number (`1` for none); `SNES2C_PARALLEL_LOG=1` logs each batch they run. The C is the same either way.
 
 ## Tests
 

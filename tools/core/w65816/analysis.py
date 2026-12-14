@@ -61,8 +61,14 @@ class State(NamedTuple):
     zero: object = None  # True, False, None: the Z flag after a load of an immediate, for BEQ and BNE
     stack_read: bool = False    # the instruction before was TSC (A holds S): a store now saves the stack
     slot_read: bool = False     # the instruction before loaded A from a thread's stack slot: TCS now switches
+    back_read: bool = False     # the instruction before loaded A from the scheduler's own slot: TCS gives its S back
+    scheduling: bool = False    # the scheduler's code after a switch (a yield's following code), up to its S back
+    phk: bool = False           # the instruction before was PHK
+    hand: object = None         # the long return address pushed by hand (PHK; PEA), nothing pushed or pulled since:
+                                # a jump through memory now is a call that returns there (hand_calls)
     past: bool = False  # a PLP took flags no PHP of this code saved: the code pulls its callers' frame (a non-local
                         # exit, PLX PLX JMP into the caller's caller's epilogue), and its return is not to its caller
+    constant: tuple = ()    # the bytes a PEA pushed that are still on top of the stack, the top first
 
 
 # Instructions that leave the Z flag as it is
@@ -101,6 +107,13 @@ class Result:
                                                        # (address, m, x) of what follows it: the scheduler's code
     resumes: set = field(default_factory=set)          # addresses of the code after a switch that pulls and returns
     thread_switches: set = field(default_factory=set)  # addresses of TCS that load a thread's saved S
+    hand_calls: dict = field(default_factory=dict)     # address of a jump through memory made a long call by hand
+                                                        # (PHK; PEA return - 1; ...; JML (pointer)) -> where its
+                                                        # targets return
+    thread_ends: set = field(default_factory=set)      # addresses of TCS where a thread's code gives the scheduler
+                                                        # its S back: the thread has ended (also in suspends)
+    scheduler_backs: set = field(default_factory=set)  # addresses of TCS where the scheduler's code, after a
+                                                        # switch, takes back the S it saved right before it
     thread_starts: set = field(default_factory=set)    # (address, m, x) after a switch that starts a thread: its
                                                        # first code, a function of its own
 
@@ -158,6 +171,12 @@ def _effect(instruction, state):
         carry = None                # the carry takes the old E bit
     elif name == "php":
         saved = (saved + ((m, x),))[-MAX_SAVED:]
+    elif name == "plp" and state.constant:
+        # (P pulled from a constant the code pushed: PEA $0089; PLB; PLP, DB $89 and every flag clear (International
+        # Superstar Soccer Deluxe's 00A4FB, before its block move))
+        value = state.constant[0]
+        m, x = bool(value & 0x20), bool(value & 0x10)
+        carry = bool(value & 0x01)
     elif name == "plp":
         if saved:
             m, x = saved[-1]
@@ -168,8 +187,26 @@ def _effect(instruction, state):
         carry = None
     elif name in ("adc", "sbc", "cmp", "cpx", "cpy", "asl", "lsr", "rol", "ror", "plp", "rti"):
         carry = None
-    return state._replace(m=m, x=x, carry=carry, saved=saved, zero=zero, past=past, stack_read=name == "tsc",
-                          slot_read=False)
+    # (S stays in A across instructions that change neither: TSC, REP #$20, STA slot (Goof Troop's 008164))
+    keeps = state.stack_read and name in ("rep", "sep", "clc", "sec", "cli", "sei", "cld", "nop")
+    # (a return address pushed by hand: PHK, then PEA its low word less one; it stands until the stack moves again)
+    hand = state.hand
+    if name == "pea" and state.phk:
+        hand = (instruction.address & 0xFF0000) | ((instruction.operand.value + 1) & 0xFFFF)
+    elif name.startswith(("ph", "pl", "pe")) or name in ("tcs", "txs", "mvn", "mvp", "xce"):
+        hand = None
+    if name == "pea":
+        constant = ((instruction.operand.value & 0xFF), (instruction.operand.value >> 8) & 0xFF)
+    elif name in ("plb", "plp") and state.constant:
+        constant = state.constant[1:]
+    elif name.startswith(("ph", "pl", "pe")) or name in ("tcs", "txs", "rts", "rtl", "rti", "jsr", "jsl", "brk",
+                                                          "cop"):
+        constant = ()
+    else:
+        constant = state.constant
+    return state._replace(m=m, x=x, carry=carry, saved=saved, zero=zero, past=past, constant=constant,
+                          stack_read=name == "tsc" or keeps, slot_read=False, back_read=False,
+                          phk=name == "phk", hand=hand)
 
 
 def _needs(instruction_opcode):
@@ -218,13 +255,14 @@ def read_table(mem, start, size, canonical, decoded, labels=frozenset()):
 
 
 def analyze(mem, entries, canonical, table_calls=None, labels=frozenset(), data=frozenset(), dispatch=None,
-            stack_slots=frozenset()):
+            stack_slots=frozenset(), scheduler_slots=frozenset()):
     """entries: [(address, m, x)] with m and x True, False or None; table_calls: {routine address: (entry size,
     or a function of the call's following address that gives the targets, (m, x) at the targets)}; labels, data:
     canonical addresses (see the module's notes); dispatch: {address of a jump or call through memory, or of a
     return used as a jump: [(target, m, x)]}, followed with those flags, or where one is None the flag at
     the jump (w65816/discover.py finds them); stack_slots: the operands (mode, value) that code loads S from
-    (LDA slot, TCS: a thread's saved stack; discover.stack_slots). Returns a Result.
+    (LDA slot, TCS: a thread's saved stack; discover.stack_slots); scheduler_slots: those the scheduler keeps its
+    own S in while a thread runs (discover.scheduler_slot). Returns a Result.
 
     Threads (a cooperative scheduler): code that saves S in one of those slots (TSC, then STA slot) leaves its
     thread (a yield); code that loads S from one (LDA slot, TCS) switches to another thread. After a switch,
@@ -279,23 +317,37 @@ def analyze(mem, entries, canonical, table_calls=None, labels=frozenset(), data=
                 result.edges.setdefault(key, {}).setdefault(origin, set()).add((entry, table_m, table_x))
 
     yields = []                 # (key, address, state after, flags) of each yield's store, as the paths reach it
-    switches = []               # (key, address, flags) of each switch: the yields' following code goes on there
+    switches = []               # (key, address, flags, saved) of each switch: the yields' following code goes on there
+    resume_widths = {}          # resume -> {(m, x)} of the switches that come to it
 
     def resume_code(start):
-        """Whether the code at 'start' pulls registers, then returns (a thread's resume), as the CPU reads it."""
+        """Whether the code at 'start' pulls registers, then returns (a thread's resume), as the CPU reads it; REP
+        and SEP may come between, for the pulls' widths (Goof Troop's 0080DB: REP #$10; PLY; PLX; PLA; PLP...)."""
         address = start
-        for _ in range(8):
-            mnemonic = dis.decode(mem, address, True, True).mnemonic
-            if mnemonic in ("rts", "rtl", "rti"):
+        for _ in range(10):
+            instruction = dis.decode(mem, address, True, True)
+            if instruction.mnemonic in ("rts", "rtl", "rti"):
                 return True
-            if mnemonic not in ("pla", "plx", "ply", "plp", "pld", "plb"):
+            if instruction.mnemonic not in ("pla", "plx", "ply", "plp", "pld", "plb", "rep", "sep"):
                 return False
-            address = (address & 0xFF0000) | ((address + 1) & 0xFFFF)
+            address = (address & 0xFF0000) | ((address + instruction.length) & 0xFFFF)
         return False
 
-    def after_switch(key, address, here, following, m, x):
-        """What follows a yield's store: the scheduler's code, after each switch."""
-        push(following, State(m, x, None), key, address, origin_flags=here)
+    cartridge = getattr(mem, "cartridge", None)
+
+    def mirrored(resume):
+        """Whether a lower resume is the same bytes of the ROM (a copy of the scheduler in a mirror bank: Goof
+        Troop's JMP $908000 at 00821B, into its reset in bank $10 of a 512 KB ROM). A yield goes on in one of them,
+        the same pulls and return either way."""
+        offset = cartridge.rom_offset(resume) if cartridge is not None else None
+        return offset is not None and any(other < resume and cartridge.rom_offset(other) == offset
+                                          for other in result.resumes)
+
+    def after_switch(key, address, here, following, m, x, saved=()):
+        """What follows a yield's store: the scheduler's code, after each switch. It has the flags the scheduler
+        pushed before the switch ('saved'): that code gives the scheduler its S back and pulls them (Goof Troop's
+        008122: LDA $0025; TCS; PLB; PLP, for the PHP at 0080EC)."""
+        push(following, State(m, x, None, saved, scheduling=True), key, address, origin_flags=here)
 
     for address, m, x in entries:
         address = canonical(address)
@@ -320,8 +372,8 @@ def analyze(mem, entries, canonical, table_calls=None, labels=frozenset(), data=
             result.exit_carry[(key, exit_flags)] = carry
             for following_address, after, caller, call_address, call_flags in waiting.get(key, ()):
                 result.successors.setdefault(call_address, set()).add(following_address)
-                push(following_address, State(exit_flags[0], exit_flags[1], carry, after.saved), caller,
-                     address, edge=False)
+                push(following_address, State(exit_flags[0], exit_flags[1], carry, after.saved, hand=after.hand),
+                     caller, address, edge=False)
                 result.edges.setdefault(caller, {}).setdefault((call_address, *call_flags), set()).add(
                     (following_address, *exit_flags))
 
@@ -363,35 +415,60 @@ def analyze(mem, entries, canonical, table_calls=None, labels=frozenset(), data=
                 and (instruction.operand.mode, instruction.operand.value) in stack_slots:
             # a yield (see above): the thread goes on with each resume's code; the scheduler, after each switch,
             # with what follows the store
-            after = _effect(instruction, state)
-            # (the resume's code starts with the flags the yield's PHP saved, which its PLP takes back: a node of
-            # its own for each, as the C has it; PLP reads the same whatever the flags before it)
-            m_back, x_back = after.saved[-1] if after.saved else (after.m, after.x)
-            after = after._replace(m=m_back, x=x_back, stack_read=False, carry=None, zero=None)
+            # (the code after the store, the scheduler's after its switch, goes on with the widths the store has; a
+            # resume's code starts with those of the switch that comes to it, the pulls before its PLP taking them
+            # (Goof Troop's 0080DB: REP #$10; PLY; PLX; PLA, A as 16 bits from its switch at 0080DA, as the yield's
+            # REP #$30; PHA pushed it), and its PLP the flags the yield's PHP saved, which the state keeps)
+            after = _effect(instruction, state)._replace(stack_read=False, carry=None, zero=None)
             yields.append((key, address, after, here))
             if address not in result.suspends:
                 result.suspends[address] = (following, after.m, after.x)
-                for switch_key, switch_address, switch_flags in switches:
-                    after_switch(switch_key, switch_address, switch_flags, following, after.m, after.x)
+                for switch_key, switch_address, switch_flags, switch_saved in switches:
+                    after_switch(switch_key, switch_address, switch_flags, following, after.m, after.x, switch_saved)
             for resume in sorted(result.resumes):
-                push(resume, after, key, address, origin_flags=here)
+                if not mirrored(resume):
+                    for m_switch, x_switch in sorted(resume_widths.get(resume, ()), key=repr):
+                        push(resume, after._replace(m=m_switch, x=x_switch), key, address, origin_flags=here)
         elif flow == dis.FLOW_NORMAL and instruction.mnemonic == "tcs" and state.slot_read:
             # a switch (see above): a resume (its code is the yields'), or a start (its code, a function)
             result.thread_switches.add(address)
             if resume_code(following):
-                if following not in result.resumes:
-                    result.resumes.add(following)
-                    for yield_key, store, after, yield_flags in yields:     # (each yield's thread goes on there)
-                        push(following, after, yield_key, store, origin_flags=yield_flags)
+                result.resumes.add(following)
+                if (state.m, state.x) not in resume_widths.setdefault(following, set()):
+                    resume_widths[following].add((state.m, state.x))
+                    for yield_key, store, after, yield_flags in ([] if mirrored(following) else yields):
+                        # (each yield's thread goes on there, with the switch's widths)
+                        push(following, after._replace(m=state.m, x=state.x), yield_key, store,
+                             origin_flags=yield_flags)
             else:
                 result.thread_starts.add(enter(following, state.m, state.x, address))
-            switches.append((key, address, here))
+            switches.append((key, address, here, state.saved))
             for following_address, m_after, x_after in result.suspends.values():
-                after_switch(key, address, here, following_address, m_after, x_after)
+                after_switch(key, address, here, following_address, m_after, x_after, state.saved)
+        elif flow == dis.FLOW_NORMAL and instruction.mnemonic == "tcs" and state.back_read:
+            # the scheduler's S given back (LDA from its own slot, TCS). After a yield's store it is the scheduler's
+            # code, which goes on with what it pushed before its switch (after_switch gave those flags). In a
+            # thread's own code the thread has ended (Final Fight's 00822D: LDA $0000C2; TCS; PLB; PLP; JMP $80EC,
+            # its slot set for a new start): as the C sees it a yield that nothing resumes, the scheduler going on
+            # after its switch with the code after the TCS, as after a yield's store
+            after = _effect(instruction, state)._replace(scheduling=False)
+            if state.scheduling:
+                result.scheduler_backs.add(address)
+                push(following, after, key, address, origin_flags=here)
+            else:
+                result.thread_ends.add(address)
+                if address not in result.suspends:
+                    result.suspends[address] = (following, after.m, after.x)
+                    for switch_key, switch_address, switch_flags, switch_saved in switches:
+                        after_switch(switch_key, switch_address, switch_flags, following, after.m, after.x,
+                                     switch_saved)
         elif flow == dis.FLOW_NORMAL:
             after = _effect(instruction, state)
             if instruction.mnemonic == "lda" and (instruction.operand.mode, instruction.operand.value) in stack_slots:
                 after = after._replace(slot_read=True)
+            elif instruction.mnemonic == "lda" and (instruction.operand.mode, instruction.operand.value) \
+                    in scheduler_slots:
+                after = after._replace(back_read=True)
             push(following, after, key, address, origin_flags=here)
         elif flow == dis.FLOW_BRANCH:
             decided = DECIDED.get(instruction.mnemonic)
@@ -403,7 +480,26 @@ def analyze(mem, entries, canonical, table_calls=None, labels=frozenset(), data=
             if taken is not False:
                 go(instruction.target, state)
         elif flow == dis.FLOW_JUMP:
-            if instruction.target is None:
+            back = canonical(state.hand) if instruction.target is None and state.hand is not None else None
+            if back is not None:
+                # a long call made by hand (PHK; PEA; ...; JML (pointer)): each target a callee, whose RTL comes
+                # back to the address pushed (International Superstar Soccer Deluxe's task scheduler, 00B405: PHK;
+                # PEA $B401, the task's state loaded into $142C, JML ($142C); the states return to 00B402)
+                result.indirect[address] = instruction
+                result.hand_calls[address] = back
+                after = State(state.m, state.x, None, state.saved)
+                targets = [(canonical(t), m, x) for t, m, x in dispatch.get(address, ())]
+                for target, m, x in targets:
+                    if target is None:
+                        continue
+                    callee = enter(target, state.m if m is None else m, state.x if x is None else x, address)
+                    waiting.setdefault(callee, []).append((back, after, key, address, here))
+                    for exit_m, exit_x in result.exits[callee]:
+                        push(back, State(exit_m, exit_x, result.exit_carry.get((callee, (exit_m, exit_x))),
+                                         state.saved), key, address, origin_flags=here)
+                if not targets:
+                    push(back, after, key, address, origin_flags=here)
+            elif instruction.target is None:
                 result.indirect[address] = instruction
                 for target, m, x in dispatch.get(address, ()):
                     go(target, State(state.m if m is None else m, state.x if x is None else x, None, state.saved))
@@ -422,7 +518,7 @@ def analyze(mem, entries, canonical, table_calls=None, labels=frozenset(), data=
             else:
                 go(instruction.target, state)
         elif flow == dis.FLOW_CALL:
-            after = State(state.m, state.x, None, state.saved)
+            after = State(state.m, state.x, None, state.saved, hand=state.hand)
             if instruction.target is None:
                 result.indirect[address] = instruction
                 targets = [t for t in (canonical(t) for t, _, _ in dispatch.get(address, ())) if t is not None]
@@ -431,7 +527,7 @@ def analyze(mem, entries, canonical, table_calls=None, labels=frozenset(), data=
                     waiting.setdefault(callee, []).append((following, after, key, address, here))
                     for exit_m, exit_x in result.exits[callee]:
                         push(following, State(exit_m, exit_x, result.exit_carry.get((callee, (exit_m, exit_x))),
-                                              state.saved), key, address, origin_flags=here)
+                                              state.saved, hand=state.hand), key, address, origin_flags=here)
                 if not targets:
                     push(following, after, key, address, origin_flags=here)
                 continue
@@ -447,7 +543,7 @@ def analyze(mem, entries, canonical, table_calls=None, labels=frozenset(), data=
             waiting.setdefault(callee, []).append((following, after, key, address, here))
             for exit_m, exit_x in result.exits[callee]:
                 push(following, State(exit_m, exit_x, result.exit_carry.get((callee, (exit_m, exit_x))),
-                                      state.saved), key, address, origin_flags=here)
+                                      state.saved, hand=state.hand), key, address, origin_flags=here)
         elif flow == dis.FLOW_RETURN:
             if address in dispatch:         # a return used as a jump: the address it pulls was pushed before
                 for target, m, x in dispatch[address]:

@@ -68,8 +68,136 @@ ASSUMED = "?decimal"
 DECIMAL_CHECK = "decimal_clear_"
 
 
+# a function that sets SP to an address of its own and later gives it back from where it saved it (the 65816's TSC;
+# STA $04 ... LDA #$03DF; TCS, pushes that fill a table, then LDA $04; TCS) keeps SP in memory in between: SP is
+# STACK_VALUE (plus STACK_VALUE_BIAS), its pushes and pulls the console's memory, and the slots go on from where it
+# was saved once it is back; off, where such code starts a stack of its own (NEW_STACK) (w65816 sets it)
+MOVED_STACKS = False
+MOVED = "moved"
+# where SP is in memory (MOVED), what an interrupt pushes lands in the table the code fills: a function of
+# STACK_VALUE's register that gives the statement to put before each point an interrupt may come at
+# (cpu.current.interrupt_effects), which hands the runtime S and the registers as they are there; or None
+MOVED_STATE = None         # SP where MOVED_STACKS keeps it in memory
+
+
 class StackError(Exception):
     pass
+
+
+# A function that stores its stack's address for other code (TSC; INA; STA $142A, and no TCS from it of its own) has
+# its pushes read and written there by that code: the address of the word it pushed, through which a callee changes
+# it (International Superstar Soccer Deluxe's task scheduler at 00AF06: the next task's address it pushed, PEI ($3E),
+# which the code that makes a task rewrites through $142A). Its slots are then also the console's memory: each
+# store to one is stored there too, at STACK_VALUE's address for it, and each read of one reads that memory. Off by
+# default (the 65816's: decompile_65816.py).
+REAL_FRAMES = False
+_real = False       # (slots(): the function being rewritten is one of those)
+
+
+def gives_stack_address(function):
+    """Whether REAL_FRAMES applies: the function stores a copy of SP (or a sum with it: TSC; INA; STA) somewhere
+    and never sets SP from what it reads back there."""
+    if not REAL_FRAMES or STACK_VALUE is None or WRAP_BITS is None:
+        return False
+    saved, restored = set(), set()
+    for block in function.blocks.values():
+        copies, defined = set(), {}     # (the registers and temporaries, by name, that hold SP)
+
+        def holds(value):
+            # (what is read through SP is not SP: a pull)
+            if any(isinstance(node, ir.Load) for node in ir.walk(value)):
+                return False
+            return any(isinstance(node, ir.Reg) and (node.index == cpu.current.sp or node.index in copies)
+                       or isinstance(node, ir.Temp) and node.name in copies for node in ir.walk(value))
+
+        for statement in block.statements:
+            if isinstance(statement, ir.SetTemp):
+                defined[statement.temp.name] = statement.value
+                if holds(statement.value):
+                    copies.add(statement.temp.name)
+            if isinstance(statement, ir.Store) and holds(statement.value):
+                saved.add(repr(statement.address))
+            if isinstance(statement, ir.SetReg):
+                if statement.index == cpu.current.sp:
+                    held = {node.index for node in ir.walk(statement.value) if isinstance(node, ir.Reg)}
+                    if len(held) == 1 and ("reg", next(iter(held))) in defined:
+                        restored |= loads_in(defined[("reg", next(iter(held)))],
+                                             {k: v for k, v in defined.items() if isinstance(k, str)}) or set()
+                    continue
+                defined[("reg", statement.index)] = statement.value
+                if holds(statement.value):
+                    copies.add(statement.index)
+                else:
+                    copies.discard(statement.index)
+    return bool(saved - restored)
+
+
+def real_place(offset, sp):
+    """The console's address of the slot at 'offset' where SP stands at 'sp', or None where it is not one of the
+    function's own stack as it found it."""
+    if not _real or not isinstance(sp, int) or not -0x1000 < sp < 0x1000 or not -0x1000 < offset < 0:
+        return None
+    return ir.zext(real_value(offset, sp, cpu.current.register_bits[STACK_VALUE]), 32)
+
+
+def moves_stack(function):
+    """Whether MOVED_STACKS applies: the function sets SP to a constant, stores SP somewhere (a register copied
+    from SP, then stored: TSC; STA $04) and sets SP from what it reads back there (LDA $04; TCS)."""
+    if not MOVED_STACKS or STACK_VALUE is None:
+        return False
+    constant, saved, restored = False, set(), set()
+    for block in function.blocks.values():
+        copies, defined = set(), {}
+        for statement in block.statements:
+            if isinstance(statement, ir.SetTemp):
+                defined[statement.temp.name] = statement.value
+            if isinstance(statement, ir.Store):
+                held = {node.index for node in ir.walk(statement.value) if isinstance(node, ir.Reg)}
+                if held and held <= copies:
+                    saved.add(repr(statement.address))
+            if isinstance(statement, ir.SetReg):
+                if statement.index == cpu.current.sp:
+                    if isinstance(statement.value, ir.Const):
+                        constant = True
+                    held = {node.index for node in ir.walk(statement.value) if isinstance(node, ir.Reg)}
+                    if len(held) == 1 and ("reg", next(iter(held))) in defined:
+                        restored |= loads_in(defined[("reg", next(iter(held)))],
+                                             {k: v for k, v in defined.items() if isinstance(k, str)}) or set()
+                    continue
+                defined[("reg", statement.index)] = statement.value
+                if mentions_sp(statement.value):
+                    copies.add(statement.index)
+                else:
+                    copies.discard(statement.index)
+    return constant and bool(saved & restored)
+
+
+def in_memory(node):
+    """A rebuild() change for code where SP is in memory (MOVED): SP is STACK_VALUE plus STACK_VALUE_BIAS."""
+    if isinstance(node, ir.Reg) and node.index == cpu.current.sp:
+        register = ir.Reg(STACK_VALUE, cpu.current.register_bits[STACK_VALUE])
+        return ir.op("add", (register, ir.const(STACK_VALUE_BIAS, register.bits)), register.bits)
+    return None
+
+
+def loads_in(expression, temps):
+    """The addresses (as text) of the memory 'expression' reads, through the temporaries 'temps' defines; None where
+    it reads anything but memory and constants."""
+    found = set()
+    for node in ir.walk(expression):
+        if isinstance(node, ir.Load):
+            found.add(repr(node.address))
+        elif isinstance(node, ir.Temp):
+            if node.name not in temps:
+                return None
+            inner = loads_in(temps[node.name], temps)
+            if inner is None:
+                return None
+            found |= inner
+        elif isinstance(node, ir.Reg) and not any(isinstance(n, ir.Load) and node in list(ir.walk(n.address))
+                                                  for n in ir.walk(expression)):
+            return None
+    return found
 
 
 MAX_DEPTH_COPIES = 64       # blocks copied per function where ways with SP in different places meet
@@ -204,6 +332,9 @@ def slot_reader(sp, frames=None, temps=None):
         if isinstance(node, ir.Load):
             offset = offset_of(node.address, sp, temps, frames)
             if offset is not None:
+                place = real_place(offset, sp)
+                if place is not None:
+                    return ir.Load(place, node.bits)    # (REAL_FRAMES: other code may have written it)
                 return ir.Stack(offset, node.bits)
         return None
     return change
@@ -220,6 +351,15 @@ def analyse(function):
     shares, and pushes, pops and [SP] accesses go to memory, as on the V60 (code the game never calls is
     all that does it)."""
     if MEMORY_SP not in cpu.current.registers:
+        if moves_stack(function):
+            # (SP kept in memory where the function moves it (MOVED_STACKS); where even that cannot be followed,
+            # the slots as before)
+            before = copy.deepcopy(function.blocks)
+            try:
+                return slots(function)
+            except StackError:
+                function.blocks = before
+                return slots(function, moving=False)
         return slots(function)
     if ADDRESSES_IN_MEMORY:
         before = copy.deepcopy(function.blocks)
@@ -255,11 +395,21 @@ def analyse(function):
     return {label: 0 for label in function.blocks}
 
 
-def slots(function):
-    """The stack as slots: see analyse()."""
+def slots(function, moving=None):
+    """The stack as slots: see analyse(). 'moving': whether MOVED_STACKS applies (moves_stack() by default)."""
+    global _real
+    _real = gives_stack_address(function)
+    function.real_frame = _real
+    try:
+        return slots_of(function, moving)
+    finally:
+        _real = False
+
+
+def slots_of(function, moving=None):
     function.exits_caller = False
     function.deepest = 0    # (the lowest SP the function's own stack reaches: to_memory())
-    stacks = 0
+    stacks = {}     # (where SP is set, the constant): the code's own stacks, a fresh range of slots each
     restarts = {label for label, block in function.blocks.items() if sets_sp_first(block)} if RESTARTS else set()
     start = {function.entry: 0}
     start_frames = {function.entry: {}}
@@ -269,7 +419,10 @@ def slots(function):
         pristine[label] = copy.deepcopy(block)
     pending = [function.entry]
     done = set()
+    summed = False  # (SP raised past the return address by a sum, not by pulls: TSC; CLC; ADC #5; TCS)
     ends = {}       # (SP where each block ends: returns_through_slots())
+    moving = moves_stack(function) if moving is None else moving
+    saved_sp = {}   # (MOVED_STACKS: an address, as text, -> the offset of the SP the function stored there)
     while pending:
         label = pending.pop()
         if label in done:
@@ -286,6 +439,7 @@ def slots(function):
         known = temps if STACK_ARGUMENTS else None    # (the temporaries the 68000's lift reaches memory through)
         flags = {}      # (the flags this block has set to constants so far: WRAP_BITS's ADC and SBC)
         restored = False    # (SP set from a register in this block, and no call since: returns_through_slots)
+        defined = {}        # (MOVED_STACKS: what this block's temporaries and registers were last set to)
 
         def at():
             """The frames where a statement reads them, and SP there (for real_value())."""
@@ -301,6 +455,70 @@ def slots(function):
                 statements.append(check)
                 frames_at.append(at())
         for statement in block.statements:
+            if moving:
+                if isinstance(statement, ir.SetTemp):
+                    defined[statement.temp.name] = statement.value
+                elif isinstance(statement, ir.SetReg):
+                    defined[("reg", statement.index)] = statement.value
+            if sp == MOVED:
+                # SP in memory: STACK_VALUE is it, pushes and pulls are the console's memory, until SP is given back
+                # from where the function saved it
+                if isinstance(statement, ir.SetReg) and statement.index == cpu.current.sp:
+                    held = {node.index for node in ir.walk(statement.value) if isinstance(node, ir.Reg)}
+                    offsets = {None}
+                    if len(held) == 1 and ("reg", next(iter(held))) in defined:
+                        (register,) = held
+                        read = loads_in(defined[("reg", register)],
+                                        {k: v for k, v in defined.items() if isinstance(k, str)})
+                        offsets = {saved_sp.get(address) for address in read} if read else {None}
+                    if len(offsets) == 1 and None not in offsets:
+                        # (SP given back from where it was saved: the slots go on from there)
+                        new = offset_of(statement.value, 0, {}, {register: next(iter(offsets))}, flags)
+                        if new is not None:
+                            sp = new
+                            back = ir.rebuild(statement.value, in_memory)
+                            back = ir.trunc(back, 16) if back.bits > 16 else back
+                            statements.append(stack_value_set(ir.op("sub", (back, ir.const(STACK_VALUE_BIAS, 16)),
+                                                                    16), statement))
+                            frames_at.append(at())
+                            continue
+                    if mentions_sp(statement.value):
+                        # (a push's or a pull's step, or any sum with SP: STACK_VALUE moves with it)
+                        moved = ir.rebuild(statement.value, in_memory)
+                        if moved.bits != 16:
+                            moved = ir.trunc(moved, 16)
+                        statements.append(stack_value_set(ir.op("sub", (moved, ir.const(STACK_VALUE_BIAS, 16)), 16),
+                                                          statement))
+                        frames_at.append(at())
+                        continue
+                    if not isinstance(statement.value, ir.Const):
+                        raise StackError(f"{function.name}: SP set to {statement.value} where it is in memory")
+                    statements.append(stack_value_set(ir.const((statement.value.value - STACK_VALUE_BIAS) & 0xFFFF,
+                                                               16), statement))
+                    frames_at.append(at())
+                    continue
+                if isinstance(statement, ir.Call):
+                    raise StackError(f"{function.name}: a call where SP is in memory")
+                if isinstance(statement, ir.SetReg) and statement.index in FRAME_REGISTERS:
+                    frames.pop(statement.index, None)
+                if MOVED_STATE is not None and isinstance(statement, ir.Effect) \
+                        and statement.name in (cpu.current.interrupt_effects or ()):
+                    state = MOVED_STATE(ir.Reg(STACK_VALUE, cpu.current.register_bits[STACK_VALUE]))
+                    if hasattr(statement, "origin"):
+                        state.origin = statement.origin
+                    statements.append(state)
+                    frames_at.append(at())
+                ir.map_statement(statement, in_memory)
+                statements.append(statement)
+                frames_at.append(at())
+                continue
+            if moving and isinstance(statement, ir.Store) and frames:
+                # (SP stored where the function will take it back from: TSC; STA $04. The C gives STACK_VALUE the
+                # value read back, whatever it is; the slots go on from the offset saved, as the game's own code
+                # needs them to (International Superstar Soccer Deluxe's 00957B, which also sets D on one way))
+                held = {node.index for node in ir.walk(statement.value) if isinstance(node, ir.Reg)}
+                if len(held) == 1 and next(iter(held)) in frames:
+                    saved_sp[repr(statement.address)] = frames[next(iter(held))]
             if WRAP_BITS is not None and frames:
                 # (an access through a frame register (the direct page a frame became) becomes a slot, which takes
                 # no time in C: the work RAM's bytes it read or wrote take theirs here, as the stack's do)
@@ -345,11 +563,23 @@ def slots(function):
             if isinstance(statement, ir.SetReg) and statement.index == cpu.current.sp:
                 new = offset_of(statement.value, sp, temps, frames, flags)
                 checked(new, statement)
+                if new is None and moving and isinstance(statement.value, ir.Const):
+                    # (SP in memory from here: MOVED_STACKS)
+                    statements.append(stack_value_set(ir.const((statement.value.value - STACK_VALUE_BIAS) & 0xFFFF,
+                                                               16), statement))
+                    frames_at.append(at())
+                    sp = MOVED
+                    frames.clear()
+                    temps.clear()
+                    continue
                 if new is None:
                     if not isinstance(statement.value, ir.Const):
                         raise StackError(f"{function.name}: SP set to {statement.value}")
-                    stacks += 1    # the code's own stack: a fresh range of slots
-                    new = NEW_STACK * stacks
+                    # the code's own stack: a fresh range of slots, the same one each time the pass comes to the
+                    # same setting again (a loop back to the function's entry: Final Fight's 00800C, its LDX
+                    # #$1FF7; TXS at 008023 reached again by a reset into its own code)
+                    key = (getattr(statement, "origin", None) or id(statement), statement.value.value)
+                    new = stacks.setdefault(key, NEW_STACK * (len(stacks) + 1))
                     if STACK_VALUE is not None:
                         statements.append(stack_value_set(ir.const((statement.value.value - STACK_VALUE_BIAS)
                                                                    & 0xFFFF, 16), statement))
@@ -358,6 +588,8 @@ def slots(function):
                     function.deepest = min(function.deepest, new)
                 if not isinstance(statement.value, ir.Const) and not mentions_sp(statement.value):
                     restored = True     # (SP from a register that holds a stack address: returns_through_slots)
+                    if isinstance(new, int) and new in (4, 5):
+                        summed = True   # (SP raised by a sum, past the return address and more: see the returns)
                 if STACK_VALUE is not None and offset_of(statement.value, sp, temps, frames, flags) is not None \
                         and new != sp:
                     statements.append(stack_value_moved(new - sp, statement))
@@ -382,6 +614,14 @@ def slots(function):
                         slot.origin = statement.origin    # the instruction that stores it ("local" lines)
                     statements.append(slot)
                     frames_at.append(at())
+                    place = real_place(offset, sp)
+                    if place is not None:
+                        # (REAL_FRAMES: the console's memory has it too, for the code that has its address)
+                        mirror = ir.Store(place, ir.Stack(offset, statement.bits), statement.bits)
+                        if hasattr(statement, "origin"):
+                            mirror.origin = statement.origin
+                        statements.append(mirror)
+                        frames_at.append(at())
                     continue
             if isinstance(statement, ir.Call):
                 restored = False
@@ -399,6 +639,22 @@ def slots(function):
                 frames_at.append(at())
         block.statements = statements
         ends[label] = sp if restored else None
+        if sp == MOVED:
+            if isinstance(block.end, (ir.Return, ir.InterruptReturn, ir.TailCall)) \
+                    and not getattr(block.end, "unreached", False):
+                raise StackError(f"{function.name}: leaves where SP is in memory")
+            ir.map_statement(block.end, in_memory)
+            for successor in block.successors():
+                if successor in start and start[successor] != MOVED:
+                    raise StackError(f"{function.name}: SP {start[successor]} and in memory meet at {successor}")
+                if successor in start_frames and start_frames[successor] != frames:
+                    raise StackError(f"{function.name}: frames {start_frames[successor]} and {frames} meet at "
+                                     f"{successor}")
+                start_frames[successor] = dict(frames)
+                if successor not in start:
+                    start[successor] = MOVED
+                    pending.append(successor)
+            continue
         if STACK_ARGUMENTS and isinstance(block.end, ir.TailCall):
             block.end.sp = sp
         ir.map_statement(block.end, slot_reader(sp, frames, known))
@@ -428,11 +684,16 @@ def slots(function):
                 and sp == cpu.current.return_address_bytes:
             function.exits_caller = True
             block.end.leaves_caller = True
-        elif not cpu.current.return_address_bytes and sp != 0 and sp != NEW_STACK * stacks \
-                and isinstance(block.end, ir.Return) and sp in (2, 3) and getattr(block.end, "pops", None) in (2, 3):
+        elif not cpu.current.return_address_bytes and sp != 0 and sp not in stacks.values() \
+                and isinstance(block.end, ir.Return) and getattr(block.end, "pops", None) in (2, 3) \
+                and (sp in (2, 3) or summed and sp in (4, 5) and block.end.pops == 3):
             # (a CPU whose calls push nothing the C sees, the 65816's: a function that pulled its own return address
             # (PLA PLA RTS), returns to its caller's caller; its return may be another size than its call, JSR's
-            # two bytes pulled, then the RTL of a caller JSL called (MMX 01EC4D))
+            # two bytes pulled, then the RTL of a caller JSL called (MMX 01EC4D). One that drops a byte or two more
+            # drops what its caller had pushed when it called, and returns for it all the same (International
+            # Superstar Soccer Deluxe's 05800C, a task's state that ends its scheduler's turn: TSC; CLC; ADC #5;
+            # TCS; RTL, past its own return address and the word the scheduler pushed before the call, PEI ($3E));
+            # only where SP was raised by such a sum: pulls that take as much are two return addresses, below)
             function.exits_caller = True
             block.end.leaves_caller = True
         elif not cpu.current.return_address_bytes and sp in (2, 3) and isinstance(block.end, ir.TailCall):
@@ -445,7 +706,7 @@ def slots(function):
             block.end.leaves_caller = True
             function.exits_caller = True
         elif not cpu.current.return_address_bytes and sp in (4, 5, 6) and isinstance(block.end, ir.Goto) \
-                and isinstance(block.end.target, int):
+                and isinstance(block.end.target, int) and not summed:
             # (the same where the code it jumps to is part of this function too: the jump is the exit, the code
             # there runs in the caller's caller, which goes on at it)
             unwind = ir.SetReg(UNWIND_TO, ir.const(block.end.target & 0xFFFFFF))
@@ -457,7 +718,7 @@ def slots(function):
             function.exits_caller = True
             function.unwinds = True
         elif not cpu.current.return_address_bytes and sp in (4, 5, 6) and isinstance(block.end, ir.TailCall) \
-                and isinstance(block.end.target, int):
+                and isinstance(block.end.target, int) and not summed:
             # (the 65816's again: a function that pulls its own return address and its caller's, and jumps (PLX PLX
             # JMP) into code of its caller's caller: a non-local exit. It returns past its caller, and the
             # caller's caller goes on at the jump's target (UNWIND_TO; link_caller_exits))
@@ -469,10 +730,10 @@ def slots(function):
             block.end.leaves_caller = True
             function.exits_caller = True
             function.unwinds = True
-        elif not cpu.current.return_address_bytes and sp != 0 and sp != NEW_STACK * stacks \
+        elif not cpu.current.return_address_bytes and sp != 0 and sp not in stacks.values() \
                 and isinstance(block.end, ir.TailCall) and not getattr(block.end, "never_returns", False):
             raise StackError(f"{function.name}: jumps on with SP {sp:+d} from where it started")
-        elif isinstance(block.end, (ir.Return, ir.InterruptReturn)) and sp != 0 and sp != NEW_STACK * stacks \
+        elif isinstance(block.end, (ir.Return, ir.InterruptReturn)) and sp != 0 and sp not in stacks.values() \
                 and not getattr(block.end, "unreached", False):
             # (a block the code never leaves, marked so (w65816/function.py unreached): the stack may be anywhere)
             # (code that set up a stack of its own may hand over to its caller with that stack in place: the
@@ -484,7 +745,16 @@ def slots(function):
             if successor in start and start[successor] != sp and frames                     and start_frames.get(successor) == frames and resets_sp_from_frame(function, successor, frames, originals):
                 continue    # (SP where it is does not matter: the frame gives it back before anything uses it)
             if successor in start_frames and start_frames[successor] != frames:
-                raise StackError(f"{function.name}: frames {start_frames[successor]} and {frames} meet at {successor}")
+                # (a register that is a frame one way and not the other, or another frame: no matter where the
+                # code there sets it before anything reads it (International Superstar Soccer Deluxe's 00B402,
+                # after TSC; INA; STA: A still S + 1 on the way down, and not after the call that comes back
+                # there, whose code goes on with LDA))
+                other = start_frames[successor]
+                common = {index: offset for index, offset in frames.items() if other.get(index) == offset}
+                differing = (set(frames) | set(other)) - set(common)
+                if not all(set_before_read(pristine[successor], index) for index in differing):
+                    raise StackError(f"{function.name}: frames {other} and {frames} meet at {successor}")
+                frames = common
             start_frames[successor] = dict(frames)
             if successor in start and start[successor] != sp:
                 target = function.blocks[successor]
@@ -569,6 +839,19 @@ def resets_sp_from_frame(function, label, frames, originals):
     return False
 
 
+def set_before_read(block, index):
+    """True when the block sets the register before anything in it reads it, a call taken as a read."""
+    for statement in block.statements:
+        if isinstance(statement, ir.Call):
+            return False
+        if any(isinstance(node, ir.Reg) and node.index == index
+               for expression in ir.statement_expressions(statement) for node in ir.walk(expression)):
+            return False
+        if isinstance(statement, ir.SetReg) and statement.index == index:
+            return True
+    return False
+
+
 def sets_sp_first(block):
     """True when the block sets SP to a constant before anything in it reads SP (RESTARTS)."""
     for statement in block.statements:
@@ -585,6 +868,9 @@ def link_caller_exits(functions):
     In C it sets LEFT_CALLER on that way out, and a call of it is followed by a return when it is set (the
     caller clears it before the call): {entry: function}, rewritten in place."""
     exiting = {entry for entry, function in functions.items() if getattr(function, "exits_caller", False)}
+    # (and one whose return the core runs, which the runtime says it went past the caller or not: left_by_core)
+    exiting |= {entry for entry, function in functions.items()
+                if any(getattr(block.end, "left_by_core", False) for block in function.blocks.values())}
     changed = True
     while changed:
         changed = False
@@ -706,6 +992,7 @@ def caller_exits_always_said(functions, exiting):
         for block in function.blocks.values():
             end = block.end
             if isinstance(end, ir.Return) and not getattr(end, "leaves_caller", False) \
+                    and not getattr(end, "left_by_core", False) \
                     or isinstance(end, ir.TailCall) and ir.function_of(end.target) not in exiting:
                 clear = ir.SetReg(LEFT_CALLER, ir.const(0))
                 clear.origin = getattr(end, "origin", None)

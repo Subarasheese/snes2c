@@ -229,6 +229,31 @@ uint32_t table_target(uint32_t routine, unsigned index);    /* a table call the 
  * yield's address, core_register and core_flag the registers it had. thread_yield, a thread's yield (its TSC stored
  * to its slot), with the S 's' it stores: it waits until a switch with that S resumes it. A thread whose code goes on
  * into the scheduler's (it has ended) and comes to a switch hands that switch to the first C stack, and stops. */
+/* a jump through a pointer the game keeps in work RAM, whose targets the ROM does not all show: known_target gives
+ * 'target' where it is one the C has a case for at the jump 'site' (snes_known_targets, vectors.c: site, count, the
+ * targets; again for each site), else UNKNOWN_TARGET, the switch's case that runs it on the core: core_jump with
+ * unknown_target(), the target itself, until a return takes S above 's'. 'back', the return address the code finds
+ * above 's' ('size' bytes, none for 0): the core writes it there. */
+/* core_call for code that sets D and leaves it so: the C takes the D it left (core_register(3)) */
+void core_call_d(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d,
+	uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal, uint32_t s);
+#define UNKNOWN_TARGET 0xFFFFFFFFu
+/* whether the last core_jump's code went back past the function it stood for the return of: its last return took S
+ * further above where it started than that return pulled (it pulled its caller's return address before) */
+uint32_t core_left_caller(uint32_t pops);
+uint32_t known_target(uint32_t site, uint32_t target);
+uint32_t unknown_target(void);
+void core_jump(uint32_t address, unsigned m, unsigned x, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d,
+	uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal, uint32_t s,
+	uint32_t back, uint32_t size);
+extern const uint32_t snes_known_targets[];
+extern const unsigned snes_known_targets_count;
+
+/* where the code has S in a table it fills with pushes (decompiler/stack.py MOVED): before each block there, S and
+ * the registers as the console has them. An interrupt at that block then runs on the core from them, so that what
+ * it and its handler push land in the table as on the console; stack_set (S given back) ends it. */
+void core_interrupt_state(uint32_t a, uint32_t x_register, uint32_t y, uint32_t d, uint32_t db, uint32_t negative,
+	uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal, uint32_t s);
 void thread_switch(uint32_t token, uint32_t after, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d,
 	uint32_t db, uint32_t negative, uint32_t overflow, uint32_t zero, uint32_t carry, uint32_t decimal);
 void thread_yield(uint32_t site, uint32_t a, uint32_t x_register, uint32_t y, uint32_t d, uint32_t db,

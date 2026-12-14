@@ -10,7 +10,7 @@ where the C goes. `tests/snes/README.md` covers the regression tests, and `tools
   tools wrote from a game.
 - **Regression tests are original programs.** A case in `tests/snes/cases/` reproduces a quirk with code of its own.
   It is named after the quirk, never after the game, and copies no game's instructions or data.
-- **Commit only when asked.** Commit on a branch unless told to commit on `main`.
+- **Commit only when asked.**
 
 ## Checking a change
 
